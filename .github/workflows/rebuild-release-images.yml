@@ -1,0 +1,86 @@
+name: Rebuild release images
+
+on:
+  schedule:
+    - cron: "0 16 * * 6"  # Saturdays at 16:00 UTC
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: 'Comma-separated or single version to rebuild (e.g., v13.0.0, v13.1.0). If empty, standard automatic selection is used.'
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read    # to read releases via API
+jobs:
+  fetch-releases:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.determine-tags.outputs.tags }}
+      latest-tag: ${{ steps.determine-tags.outputs.latest-tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Determine which tags to rebuild
+        id: determine-tags
+        run: |
+          # Fetch releases from API
+          gh api -H 'Accept: application/vnd.github+json' \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            /repos/${{ github.repository }}/releases > releases.json
+          
+          # Run the script to extract tags and write to $GITHUB_OUTPUT
+          node .github/workflows/determine-rebuild-tags.js releases.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSIONS: ${{ github.event.inputs.versions }}
+
+  rebuild:
+    needs: fetch-releases
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.fetch-releases.outputs.tags) }}
+    steps:
+      - name: Validate tag format
+        run: |
+          if [[ ! "${MATRIX_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+            echo "Invalid tag format: ${MATRIX_TAG}"
+            exit 1
+          fi
+        env:
+          MATRIX_TAG: ${{ matrix.tag }}
+
+      - name: Trigger rebuild workflows
+        run: |
+          IS_LATEST="false"
+          if [[ "${MATRIX_TAG}" == "${NEEDS_FETCH_RELEASES_OUTPUTS_LATEST_TAG}" ]]; then
+            IS_LATEST="true"
+          fi
+          
+          echo "Triggering build-images.yml for tag: ${MATRIX_TAG} (latest=$IS_LATEST)"
+          gh workflow run build-images.yml \
+            -R ${{ github.repository }} \
+            -r refs/tags/${MATRIX_TAG} \
+            -f latest=$IS_LATEST
+
+          echo "Triggering npm-release.yml for tag: ${MATRIX_TAG}"
+          gh workflow run npm-release.yml \
+            -R ${{ github.repository }} \
+            -r ${GITHUB_REF_NAME} \
+            -f rebuild-images-only=true \
+            -f latest=$IS_LATEST \
+            -f tag=${MATRIX_TAG}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MATRIX_TAG: ${{ matrix.tag }}
+          NEEDS_FETCH_RELEASES_OUTPUTS_LATEST_TAG: ${{ needs.fetch-releases.outputs.latest-tag }}

@@ -15,7 +15,7 @@
   "chrome_extensions": {
     "query": "select chrome_extensions.* from users join chrome_extensions using (uid);",
     "description": "Retrieves the list of extensions for Chrome in the target system.",
-    "purlType": "swid",
+    "purlType": "chrome-extension",
     "componentType": "application"
   },
   "firefox_addons": {
@@ -23,6 +23,24 @@
     "description": "Retrieves the list of addons for Firefox in the target system.",
     "purlType": "swid",
     "componentType": "application"
+  },
+  "vscode_extensions": {
+    "query": "select vscode_extensions.* from users join vscode_extensions using (uid);",
+    "description": "Lists all vscode extensions.",
+    "purlType": "vscode-extension",
+    "componentType": "application"
+  },
+  "chrome_search_engines": {
+    "query": "SELECT chrome_search_engines.*, chrome_search_engines.browser_type || '/' || chrome_search_engines.uid || '/' || chrome_search_engines.profile AS label FROM users JOIN chrome_search_engines USING (uid);",
+    "description": "The default search engine of every Chromium-based browser profile, for each user.",
+    "purlType": "swid",
+    "componentType": "data"
+  },
+  "ai_agent_skills": {
+    "query": "SELECT ai_agent_skills.*, hash.sha256 FROM users JOIN ai_agent_skills USING (uid) LEFT JOIN hash ON hash.path = ai_agent_skills.path UNION ALL SELECT ai_agent_skills.*, hash.sha256 FROM ai_agent_skills LEFT JOIN hash ON hash.path = ai_agent_skills.path WHERE ai_agent_skills.scope = 'system';",
+    "description": "AI agent skills (SKILL.md packages) installed for each user, through Claude Code plugins and system-wide, with the SHA-256 of each SKILL.md. Skills have no package identity, so they get no purl.",
+    "purlType": "generic",
+    "componentType": "file"
   },
   "deb_packages": {
     "query": "select * from deb_packages;",
@@ -32,12 +50,26 @@
   "apt_sources": {
     "query": "select * from apt_sources;",
     "description": "Retrieves all the APT sources to install packages from in the target Linux system.",
-    "purlType": "deb"
+    "purlType": "generic",
+    "componentType": "data"
+  },
+  "apt_ppa_sources": {
+    "query": "SELECT COALESCE(name, base_uri, source) as name, release as version, maintainer as publisher, source as description, source, base_uri, release, components, architectures FROM apt_sources WHERE base_uri LIKE '%ppa.launchpadcontent.net%' OR base_uri LIKE '%ppa.launchpad.net%';",
+    "description": "APT Personal Package Archive (PPA) sources configured on the target Linux system.",
+    "purlType": "generic",
+    "componentType": "data"
   },
   "yum_sources": {
     "query": "select * from yum_sources;",
     "description": "Display yum package manager sources.",
-    "purlType": "yum"
+    "purlType": "generic",
+    "componentType": "data"
+  },
+  "trusted_gpg_keys": {
+    "query": "SELECT COALESCE(file.filename, file.path) as name, hash.sha256 as version, file.path as description, file.path, file.directory, file.filename, file.uid, file.gid, file.mode, file.size, file.mtime, hash.sha1, hash.sha256, CASE WHEN file.path LIKE '/etc/apt/%' OR file.path LIKE '/usr/share/keyrings/%' THEN 'apt' WHEN file.path LIKE '/etc/pki/rpm-gpg/%' OR file.path LIKE '/usr/share/distribution-gpg-keys/%' THEN 'rpm' WHEN file.path LIKE '/etc/apk/keys/%' THEN 'apk' ELSE 'generic' END AS trust_domain FROM file JOIN hash USING (path) WHERE (file.path = '/etc/apt/trusted.gpg' OR file.path LIKE '/etc/apt/trusted.gpg.d/%' OR file.path LIKE '/usr/share/keyrings/%' OR file.path LIKE '/etc/pki/rpm-gpg/%' OR file.path LIKE '/usr/share/distribution-gpg-keys/%' OR file.path LIKE '/etc/apk/keys/%') AND file.type = 'regular';",
+    "description": "Trusted repository keyring material for APT, RPM/DNF, and APK package trust validation.",
+    "purlType": "generic",
+    "componentType": "cryptographic-asset"
   },
   "portage_packages": {
     "query": "select * from portage_packages;",
@@ -49,34 +81,38 @@
     "description": "Retrieves all the installed RPM packages in the target Linux system.",
     "purlType": "rpm"
   },
+  "pacman_packages": {
+    "query": "select * from pacman_packages;",
+    "description": "Retrieves all the packages pacman installed on Arch Linux and the distros built on it.",
+    "purlType": "alpm"
+  },
+  "snap_packages": {
+    "query": "select * from snap_packages;",
+    "description": "Retrieves the installed snap packages at their current revision.",
+    "purlType": "snap",
+    "componentType": "application"
+  },
+  "flatpak_packages": {
+    "query": "select app_id as name, name as display_name, version, arch, branch, commit_hash, origin, runtime, type, installation, summary, description, license, homepage, developer_name from flatpak_packages;",
+    "description": "Retrieves the Flatpak applications and runtimes installed system-wide and for each user.",
+    "purlType": "flatpak",
+    "componentType": "application"
+  },
+  "homebrew_packages": {
+    "query": "SELECT * FROM homebrew_packages;",
+    "description": "Homebrew formula and cask inventory including auto-update behavior.",
+    "purlType": "brew",
+    "componentType": "application"
+  },
   "python_packages": {
     "query": "select * from python_packages;",
     "description": "Python packages installed on system.",
     "purlType": "pypi"
   },
-  "windows_programs": {
-    "query": "select * from programs;",
-    "description": "Retrieves the list of products as they are installed by Windows Installer in the target Windows system.",
-    "purlType": "swid",
-    "componentType": "application"
-  },
-  "windows_patches": {
-    "query": "select * from patches;",
-    "description": "Retrieves all the information for the current windows drivers in the target Windows system.",
-    "purlType": "swid",
-    "componentType": "application"
-  },
-  "windows_drivers": {
-    "query": "select * from drivers;",
-    "description": "Retrieves all the information for the current windows drivers in the target Windows system.",
-    "purlType": "swid",
-    "componentType": "device-driver"
-  },
-  "windows_shared_resources": {
-    "query": "select * from shared_resources;",
-    "description": "Retrieves the list of shared resources in the target Windows system.",
-    "purlType": "swid",
-    "componentType": "data"
+  "npm_packages": {
+    "query": "SELECT * FROM npm_packages;",
+    "description": "Node packages installed on the system, including recursively discovered modern package manager layouts.",
+    "purlType": "npm"
   },
   "system_info_snapshot": {
     "query": "SELECT * FROM system_info;",
@@ -84,15 +120,39 @@
     "purlType": "swid",
     "componentType": "data"
   },
-  "pipes_snapshot": {
-    "query": "SELECT processes.path, processes.cmdline, processes.uid, processes.on_disk, pipes.name, pid FROM pipes JOIN processes USING (pid);",
-    "description": "Pipes snapshot query.",
+  "gpu_info": {
+    "query": "SELECT *, driver_version AS version, vendor AS publisher FROM gpu_info;",
+    "description": "GPU inventory with the vendor, model and installed driver version.",
+    "purlType": "swid",
+    "componentType": "device"
+  },
+  "users_snapshot": {
+    "query": "SELECT username as name, uuid as version, description, directory, shell, uid, gid FROM users;",
+    "description": "Local user inventory for account and shell posture analysis.",
     "purlType": "swid",
     "componentType": "data"
   },
-  "services_snapshot": {
-    "query": "SELECT * FROM services;",
-    "description": "Services snapshot query.",
+  "logged_in_users_snapshot": {
+    "query": "SELECT user as name, '' as version, type as description, pid, tty, host, time FROM logged_in_users;",
+    "description": "Interactive and remote user sessions currently active on the host.",
+    "purlType": "swid",
+    "componentType": "data"
+  },
+  "shell_history_snapshot": {
+    "query": "SELECT users.username as name, '' as version, shell_history.command as description, shell_history.time, shell_history.history_file, shell_history.uid FROM users JOIN shell_history USING (uid);",
+    "description": "User shell command history metadata for investigation support.",
+    "purlType": "swid",
+    "componentType": "data"
+  },
+  "authorized_keys_snapshot": {
+    "query": "SELECT users.username as name, authorized_keys.algorithm as version, authorized_keys.comment as description, authorized_keys.key_file, authorized_keys.options, authorized_keys.uid FROM users JOIN authorized_keys USING (uid);",
+    "description": "Authorized SSH key metadata per account without exporting key material.",
+    "purlType": "swid",
+    "componentType": "data"
+  },
+  "sudoers_snapshot": {
+    "query": "SELECT header as name, source as path, rule_details as description FROM sudoers;",
+    "description": "Sudo policy entries for least-privilege and privileged access review.",
     "purlType": "swid",
     "componentType": "data"
   },
@@ -102,33 +162,15 @@
     "purlType": "swid",
     "componentType": "data"
   },
-  "scheduled_tasks": {
-    "query": "SELECT * FROM scheduled_tasks;",
-    "description": "List all scheduled_tasks.",
-    "purlType": "swid",
-    "componentType": "data"
-  },
-  "homebrew_packages": {
-    "query": "SELECT * FROM homebrew_packages;",
-    "description": "List all homebrew_packages.",
-    "purlType": "swid",
-    "componentType": "data"
-  },
-  "installed_applications": {
-    "query": "SELECT * FROM apps;",
-    "description": "List all macos apps.",
-    "purlType": "swid",
-    "componentType": "data"
-  },
-  "kernel_integrity": {
-    "query": "SELECT * FROM kernel_integrity;",
-    "description": "Various Linux kernel integrity checked attributes.",
-    "purlType": "swid",
-    "componentType": "data"
-  },
   "crontab_snapshot": {
     "query": "SELECT * FROM crontab;",
     "description": "Retrieves all the jobs scheduled in crontab in the target system.",
+    "purlType": "swid",
+    "componentType": "data"
+  },
+  "sysctl_hardening": {
+    "query": "SELECT name, current_value as version, name as sysctl_key, current_value FROM system_controls WHERE name IN ('kernel.randomize_va_space', 'kernel.kptr_restrict', 'net.ipv4.conf.all.accept_redirects', 'net.ipv4.conf.default.accept_redirects', 'net.ipv4.conf.all.send_redirects', 'net.ipv4.conf.default.send_redirects');",
+    "description": "Linux sysctl posture entries aligned with common hardening baselines.",
     "purlType": "swid",
     "componentType": "data"
   },
@@ -138,17 +180,41 @@
     "purlType": "swid",
     "componentType": "data"
   },
+  "secureboot_certificates": {
+    "query": "SELECT COALESCE(common_name, subject, sha1) as name, COALESCE(subject_key_id, sha1) as version, issuer as publisher, subject as description, common_name, subject, issuer, serial, sha1, revoked, path, is_ca, self_signed, key_usage, authority_key_id, subject_key_id, signing_algorithm, key_algorithm, key_strength, not_valid_before, not_valid_after FROM secureboot_certificates;",
+    "description": "UEFI Secure Boot certificate inventory, including trusted and revoked entries, for firmware trust posture reviews.",
+    "purlType": "swid",
+    "componentType": "data"
+  },
+  "mount_hardening": {
+    "query": "SELECT path as name, flags as version, device as description, path, device, type, flags FROM mounts WHERE path IN ('/tmp', '/var/tmp', '/dev/shm', '/home');",
+    "description": "Linux mount points commonly reviewed for noexec, nodev, and nosuid hardening.",
+    "purlType": "swid",
+    "componentType": "data"
+  },
+  "systemd_units": {
+    "query": "SELECT id as name, active_state as version, description, load_state, sub_state, unit_file_state, user, fragment_path, source_path FROM systemd_units;",
+    "description": "Systemd unit state and execution source inventory.",
+    "purlType": "swid",
+    "componentType": "application"
+  },
+  "etc_services": {
+    "query": "SELECT * FROM etc_services;",
+    "description": "Service-to-port mappings configured in /etc/services.",
+    "purlType": "swid",
+    "componentType": "data"
+  },
   "behavioral_reverse_shell": {
-    "query": "SELECT DISTINCT(processes.pid), processes.parent, processes.name, processes.path, processes.cmdline, processes.cwd, processes.root, processes.uid, processes.gid, processes.start_time, process_open_sockets.remote_address, process_open_sockets.remote_port, (SELECT cmdline FROM processes AS parent_cmdline WHERE pid=processes.parent) AS parent_cmdline FROM processes JOIN process_open_sockets USING (pid) LEFT OUTER JOIN process_open_files ON processes.pid = process_open_files.pid WHERE (name='sh' OR name='bash') AND remote_address NOT IN ('0.0.0.0', '::', '') AND remote_address NOT LIKE '10.%' AND remote_address NOT LIKE '192.168.%';",
+    "query": "SELECT DISTINCT(processes.pid), processes.parent, processes.name, processes.path, processes.cmdline, processes.cwd, processes.root, processes.uid, processes.gid, processes.start_time, process_open_sockets.remote_address, process_open_sockets.remote_port, (SELECT cmdline FROM processes AS parent_cmdline WHERE pid=processes.parent) AS parent_cmdline FROM processes JOIN process_open_sockets USING (pid) WHERE (name='sh' OR name='bash') AND remote_address NOT IN ('0.0.0.0', '::', '') AND remote_address NOT LIKE '10.%' AND remote_address NOT LIKE '192.168.%';",
     "description": "Find shell processes that have open sockets.",
     "purlType": "swid",
     "componentType": "data"
   },
-  "process_events": {
-    "query": "SELECT auid, cmdline, ctime, cwd, egid, euid, gid, parent, path, pid, time, uid FROM process_events WHERE path NOT IN ('/bin/sed', '/usr/bin/tr', '/bin/gawk', '/bin/date', '/bin/mktemp', '/usr/bin/dirname', '/usr/bin/head', '/usr/bin/jq', '/bin/cut', '/bin/uname', '/bin/basename') and cmdline NOT LIKE '%_key%' AND cmdline NOT LIKE '%secret%';",
-    "description": "Process events collected from the audit framework.",
+  "elevated_processes": {
+    "query": "SELECT DISTINCT process.name, process.path, process.cmdline, process.cwd, process.root, process.uid, process.gid, process.pid, process.parent, process.start_time, process.on_disk, COALESCE(users.username, '') AS account, COALESCE(parent.name, '') AS parent_name, COALESCE(parent.path, '') AS parent_path, COALESCE(parent.cmdline, '') AS parent_cmdline, COALESCE(regex_match(process.cgroup_path, '.*/([^/]+[.](service|scope))(/|$)', 1), '') AS service_unit, CASE WHEN process.path LIKE '/usr/bin/%' OR process.path LIKE '/usr/sbin/%' OR process.path LIKE '/bin/%' OR process.path LIKE '/sbin/%' THEN 'system-package-path' WHEN process.path LIKE '/opt/%' THEN 'optional-system-path' WHEN process.path LIKE '/snap/%' THEN 'snap-path' WHEN process.path LIKE '/home/%' OR process.path LIKE '/tmp/%' OR process.path LIKE '/var/tmp/%' OR process.path LIKE '/dev/shm/%' OR process.path LIKE '/run/user/%' THEN 'user-writable-path' ELSE 'unclassified-path' END AS package_source_hint FROM processes AS process LEFT JOIN processes AS parent ON parent.pid = process.parent LEFT JOIN users ON process.uid = users.uid WHERE process.uid = 0 OR process.uid BETWEEN 1 AND 999;",
+    "description": "Processes running as root or service-style system accounts with lineage hints.",
     "purlType": "swid",
-    "componentType": "data"
+    "componentType": "application"
   },
   "ld_preload": {
     "query": "SELECT process_envs.pid, process_envs.key, process_envs.value, processes.name, processes.path, processes.cmdline, processes.cwd FROM process_envs join processes USING (pid) WHERE key = 'LD_PRELOAD';",
@@ -168,6 +234,12 @@
     "purlType": "swid",
     "componentType": "data"
   },
+  "process_open_sockets": {
+    "query": "SELECT * FROM process_open_sockets WHERE remote_address NOT IN ('0.0.0.0', '::', '');",
+    "description": "Network sockets opened by processes with non-empty remote endpoints.",
+    "purlType": "swid",
+    "componentType": "data"
+  },
   "startup_items": {
     "query": "SELECT * FROM startup_items;",
     "description": "List all startup_items.",
@@ -175,8 +247,14 @@
     "componentType": "data"
   },
   "listening_ports": {
-    "query": "SELECT DISTINCT process.name, listening.port, listening.protocol, listening.family, listening.address, process.pid, process.path, process.on_disk, process.parent, process.start_time FROM processes AS process JOIN listening_ports AS listening ON process.pid = listening.pid;",
+    "query": "SELECT DISTINCT process.name, listening.port, listening.protocol, listening.family, listening.address, process.pid, process.path, process.cmdline, process.cwd, process.uid, process.on_disk, process.parent, process.start_time FROM processes AS process JOIN listening_ports AS listening ON process.pid = listening.pid;",
     "description": "List all processes and their listening_ports.",
+    "purlType": "swid",
+    "componentType": "application"
+  },
+  "privileged_listening_ports": {
+    "query": "SELECT DISTINCT process.name, listening.port, listening.protocol, listening.family, listening.address, process.pid, process.path, process.cmdline, process.cwd, process.uid, process.gid, process.on_disk, process.parent, process.start_time, COALESCE(users.username, '') AS account, COALESCE(parent.name, '') AS parent_name, COALESCE(parent.path, '') AS parent_path, COALESCE(parent.cmdline, '') AS parent_cmdline, COALESCE(regex_match(process.cgroup_path, '.*/([^/]+[.](service|scope))(/|$)', 1), '') AS service_unit, CASE WHEN process.path LIKE '/usr/bin/%' OR process.path LIKE '/usr/sbin/%' OR process.path LIKE '/bin/%' OR process.path LIKE '/sbin/%' THEN 'system-package-path' WHEN process.path LIKE '/opt/%' THEN 'optional-system-path' WHEN process.path LIKE '/snap/%' THEN 'snap-path' WHEN process.path LIKE '/home/%' OR process.path LIKE '/tmp/%' OR process.path LIKE '/var/tmp/%' OR process.path LIKE '/dev/shm/%' OR process.path LIKE '/run/user/%' THEN 'user-writable-path' ELSE 'unclassified-path' END AS package_source_hint FROM processes AS process JOIN listening_ports AS listening ON process.pid = listening.pid LEFT JOIN processes AS parent ON parent.pid = process.parent LEFT JOIN users ON process.uid = users.uid WHERE process.uid = 0 OR process.uid BETWEEN 1 AND 999;",
+    "description": "Listening ports owned by root or service-style processes with lineage and path hints.",
     "purlType": "swid",
     "componentType": "application"
   },

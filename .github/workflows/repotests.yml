@@ -1,317 +1,1268 @@
 name: Repo tests
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/repotests.yml'
+      - 'ci/assertions.sh'
+      - 'ci/introspection-tests.sh'
+      - '.nvmrc'
+      - '.pnpmfile.cjs'
+      - 'bin/**'
+      - 'data/**'
+      - 'index.cjs'
+      - 'lib/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'test/data/actions-lock/**'
+      - 'test/data/atom-exclude-repotest/**'
+      - 'test/data/introspection-polyglot/**'
+      - 'test/data/angular-cli-scripts-repotest/**'
+      - 'test/data/angular-app-config-repotest/**'
+      - 'test/data/angular-css-config-repotest/**'
+      - 'test/data/angular-template-repotest/**'
+      - 'test/data/svelte-repotest/**'
+      - 'test/data/brotli-exposure/**'
+      - 'test/data/svelte-legacy-repotest/**'
+      - 'test/data/svelte-precision/**'
+      - 'test/data/cargo-cache-fixture/**'
+      - 'test/data/cache-disable-repotest/**'
+      - 'test/data/cbom-js-repotest/**'
+      - 'test/data/cbom-tls-groups/**'
+      - 'test/data/trace-crypto/**'
+      - 'test/data/terraform-*/**'
+      - 'test/data/cargo-workspace-repotest/**'
+      - 'test/data/evinse-php-repotest/**'
+      - 'test/data/evinse-cpp-repotest/**'
+      - 'test/data/evinse-python-repotest/**'
+      - 'test/data/go-dataflow-repotest/**'
+      - 'test/data/rust-dataflow-repotest/**'
+      - 'test/data/gguf-ai-repotest/**'
+      - 'test/data/js-pnpm-metadata-repotest/**'
+      - 'test/data/maven-optional-repotest/**'
+      - 'test/data/mcp-repotest/**'
+      - 'test/data/npm-hidden-lockfile-repotest/**'
+      - 'test/data/pixi-workspace-repotest/**'
+      - 'test/data/type-only-repotest/**'
+      - 'test/data/unused-runtime-dep-repotest/**'
+      - 'test/repotests/introspect-*/**'
+      - '!**.poku.js'
+  # Release branches run the full suite unconditionally — no path filter. The
+  # v13 purl work showed that failures surface from data files and generated
+  # output as much as from lib/, so a path-filtered run can pass while the
+  # release is broken.
   push:
     branches:
-      - master
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
+      - 'release/**'
   workflow_dispatch:
-  pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXUS_URL: ${{ secrets.NEXUS_URL }}
+
+# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token
+permissions: {}
+
+# The quick tier (cli-tests-quick-amd64 and cli-tests-quick-arm64) moved to
+# repotests-quick.yml, which runs it on every pull request and merge-group
+# build; those jobs are required status checks on master, so the quick tests
+# can no longer be skipped by a pull_request paths filter.
+#
+# Pull-request labels can narrow this suite (they only apply to pull_request
+# events; push and workflow_dispatch runs are unaffected). A run reads the
+# labels the pull request has when it starts, and adding or removing one does
+# not start a run, so a label takes effect from the next push:
+#   ci:skip-repotests  - skip every job in this workflow and the required
+#                        quick jobs in repotests-quick.yml (a skipped required
+#                        check counts as green). For changes that cannot
+#                        affect these tests (docs, CI-only edits) while a
+#                        pull request is iterating.
+#   ci:skip-windows    - drop the windows legs. Windows is
+#                        the slowest leg by far; label a PR when the change is
+#                        unix-only and the windows coverage can wait for the
+#                        merge commit's release-branch run.
 jobs:
-  build:
+  cli-tests:
     strategy:
       fail-fast: false
       matrix:
-        node-version: ['21.x']
-        os: ['ubuntu-latest', 'windows-latest']
+        java-version: ['25']
+        # The matrix context is not available to a job-level `if`, so the
+        # ci:skip-windows label drops the windows leg from the matrix itself.
+        os: ${{ fromJSON(contains(github.event.pull_request.labels.*.name, 'ci:skip-windows') && '["self-hosted-ubuntu", "ubuntu-24.04-arm", "macos-15"]' || '["self-hosted-ubuntu", "ubuntu-24.04-arm", "windows-latest", "macos-15"]') }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 210
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up JDK
-        uses: actions/setup-java@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK ${{ matrix.java-version }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with:
           distribution: 'temurin'
-          java-version: '19'
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v3
+          java-version: ${{ matrix.java-version }}
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          node-version: ${{ matrix.node-version }}
+          go-version: '1.27.0'
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed  # v2.0.5
+        with:
+          deno-version: 2.9.6
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
       - name: Trim CI agent
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
         run: |
           chmod +x contrib/free_disk_space.sh
           ./contrib/free_disk_space.sh
+      - uses: sbt/setup-sbt@20cf087132cf939c160f0e53f87ba33634003e3e  # v1.5.16
       - name: Install bazelisk - linux
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
-          curl -LO "https://github.com/bazelbuild/bazelisk/releases/download/v1.15.0/bazelisk-linux-amd64"
+          curl -LO "https://github.com/bazelbuild/bazelisk/releases/download/v1.20.0/bazelisk-linux-amd64"
           sudo mv bazelisk-linux-amd64 /usr/local/bin/bazel
+          chmod +x /usr/local/bin/bazel
+      - name: Install bazelisk - linux arm
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          curl -LO "https://github.com/bazelbuild/bazelisk/releases/download/v1.20.0/bazelisk-linux-arm64"
+          sudo mv bazelisk-linux-arm64 /usr/local/bin/bazel
+          chmod +x /usr/local/bin/bazel
+      - name: Install bazelisk - mac
+        if: matrix.os == 'macos-15'
+        run: |
+          brew install bazelisk
       - name: Install bazelisk - windows
         if: matrix.os == 'windows-latest'
         run: choco install -y bazel
-      - name: npm install, build and test
+      - name: pnpm install
         run: |
-          npm install
-          npm run build --if-present
-          npm test
-          mkdir -p repotests
+          pnpm install:frozen
           mkdir -p bomresults
           mkdir -p denoresults
         env:
           CI: true
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v2
-      - uses: swift-actions/setup-swift@v1
-        if: matrix.os == 'ubuntu-latest'
-      - uses: actions/checkout@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd  # v4.0.4
         with:
+          packages: 'platform-tools'
+      - run: sdkmanager --uninstall "build-tools;30.0.3"
+      - name: Setup swift
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          curl -fsSLO "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz"
+          tar zxf "swiftly-$(uname -m).tar.gz"
+          ./swiftly init --assume-yes --quiet-shell-followup
+          # shellcheck source=/dev/null
+          . "${SWIFTLY_HOME_DIR:-$HOME/.local/share/swiftly}/env.sh"
+          # env.sh only affects this step; later steps find swift through GITHUB_PATH
+          echo "$SWIFTLY_BIN_DIR" >> "$GITHUB_PATH"
+      - name: Setup swift
+        if: matrix.os == 'macos-15'
+        run: |
+          # shellcheck source=/dev/null
+          curl -O https://download.swift.org/swiftly/darwin/swiftly.pkg && \
+          installer -pkg swiftly.pkg -target CurrentUserHomeDirectory && \
+          ~/.swiftly/bin/swiftly init --quiet-shell-followup && \
+          . ~/.swiftly/env.sh && \
+          hash -r
+      - uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4  # v1.346.0
+        with:
+          ruby-version: '3.4.9'
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: setup-cocoapods # Not using an action, as it is not implemented for windows!
+        run: |
+          gem install cocoapods -v 1.16.2 --no-document
+        shell: bash
+      - name: pip install custom-json-diff
+        run: |
+          pip install custom-json-diff
+      - name: Allow unprivileged user namespaces (ubuntu-24.04)
+        if: startsWith(matrix.os, 'ubuntu-24')
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
           repository: 'ShiftLeftSecurity/shiftleft-java-example'
+          ref: 'cdeeba0883c06c8b210d4986288087cd9b39cee0'  # master as of 2026-10-29
           path: 'repotests/shiftleft-java-example'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'ShiftLeftSecurity/shiftleft-ts-example'
+          ref: 'bf1b887caef9150a628fc0431866d5234d65386e'  # master as of 2026-10-29
           path: 'repotests/shiftleft-ts-example'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: 'ShiftLeftSecurity/shiftleft-go-example'
-          path: 'repotests/shiftleft-go-example'
-      - uses: actions/checkout@v4
-        with:
-          repository: 'prabhu/shiftleft-scala-example'
-          path: 'repotests/shiftleft-scala-example'
-      - uses: actions/checkout@v4
-        with:
+          persist-credentials: false
           repository: 'HooliCorp/vulnerable_net_core'
+          ref: 'a20ecb5fcac9edaf1732729dc2bc3b2e81894552'  # main as of 2026-10-29
           path: 'repotests/vulnerable_net_core'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'HooliCorp/Goatly.NET'
+          ref: '1419cf7b242c301272936e992ef5ab971f785da5'  # main as of 2026-10-29
           path: 'repotests/Goatly.NET'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'HooliCorp/DjanGoat'
+          ref: 'dc75c49c8f7250bfbccf44d5357e6347191b94d2'  # master as of 2026-10-29
           path: 'repotests/DjanGoat'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'prabhu/Vulnerable-Web-Application'
+          ref: '6cadbd9a6e0ae177a8e2a33c46359fa79b3f8e3d'  # master as of 2026-10-29
           path: 'repotests/Vulnerable-Web-Application'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: matrix.os != 'windows-latest'
         with:
+          persist-credentials: false
           repository: 'prabhu/railsgoat'
+          ref: '57f282338fe6e45be17b613d1caa5f158ee4b976'  # master as of 2026-10-29
           path: 'repotests/railsgoat'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'bazelbuild/examples'
           path: 'repotests/bazel-examples'
-      - uses: actions/checkout@v4
+          ref: 'b51e3bdd468ce8c4a516d7dca993909dcc84af32'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: 'flutter/gallery'
-          ref: 'v2.10.2'
-          path: 'repotests/gallery'
-      - uses: actions/checkout@v4
-        with:
+          persist-credentials: false
           repository: 'gojek/ziggurat'
-          ref: '4.9.4'
+          ref: '900d01078bc9857007bcfcfafdd9d5990d7a19c8'  # 4.9.4 as of 2026-10-29
           path: 'repotests/ziggurat'
-      - uses: actions/checkout@v4
+      # Cloned only where the swift-markdown step below runs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15' || matrix.os == 'self-hosted-ubuntu'
         with:
+          persist-credentials: false
           repository: 'apple/swift-markdown'
-          ref: '0.3.0'
+          ref: 'e4f95e2dc23097a1a9a1dfdfe3fe3ee44de77378'  # 0.3.0 as of 2026-10-29
           path: 'repotests/swift-markdown'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: 'GoogleCloudPlatform/microservices-demo'
-          ref: 'v0.8.1'
-          path: 'repotests/microservices-demo'
-      - uses: actions/checkout@v4
+          persist-credentials: false
+          repository: 'patrickjuchli/basic-ftp'
+          ref: 'c6d277c560eaefab377bc98393da9093faf94a8f'  # master as of 2026-10-29
+          path: 'repotests/basic-ftp'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: 'zoom/meetingsdk-vuejs-sample'
-          ref: 'v2.18.0'
-          path: 'repotests/meetingsdk-vuejs-sample'
-      - uses: actions/checkout@v4
+          persist-credentials: false
+          repository: 'Atome-FE/llama-node'
+          ref: '3ad64d0af36ea4763e87ec97b4547a1c05d39029'  # main as of 2026-10-29
+          path: 'repotests/llama-node'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: 'sveltejs/examples'
-          path: 'repotests/sveltejs-examples'
-      - uses: actions/checkout@v4
+          persist-credentials: false
+          repository: 'DIYgod/RSSHub'
+          ref: '9dae4709c8fc2bbd4a0012e2412de609eb0c6872'  # master as of 2026-10-29
+          path: 'repotests/RSSHub'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'openpbs/openpbs'
-          ref: 'v23.06.06'
+          ref: 'be361a18ef37652bece0811ec709f0fe4fc52710'  # v23.06.06 as of 2026-10-29
           path: 'repotests/openpbs'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'home-assistant/android'
-          ref: '2023.11.3'
+          ref: 'a75d1da1d7a9a805215c2c39a8fdc5ff05e46d50'  # 2023.11.3 as of 2026-10-29
           path: 'repotests/ha-android'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'rust-lang/rust'
-          ref: '1.74.0'
+          ref: '79e9716c980570bfd1f666e3b16ac583f0168962'  # 1.74.0 as of 2026-10-29
           path: 'repotests/rs-rust'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'rust-lang/cargo'
-          ref: '0.75.0'
+          ref: 'ecb9851afd3095e988daaa35a48bc7f3cb748e04'  # 0.75.0 as of 2026-10-29
           path: 'repotests/rs-cargo'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'Keats/validator'
-          ref: 'v0.15.0'
+          ref: '0d53b10af0151c0e1e628307ca8351f05c84fe5c'  # v0.15.0 as of 2026-10-29
           path: 'repotests/rs-validator'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'tokio-rs/axum'
-          ref: 'axum-v0.6.20'
+          ref: '3b92cd7593a900d3c79c2aeb411f90be052a9a5c'  # axum-v0.6.20 as of 2026-10-29
           path: 'repotests/rs-axum'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'fsprojects/FAKE'
-          ref: '6.0.0'
+          ref: '40dfff00e604545fb4e185d3c613fd049b4cb714'  # 6.0.0 as of 2026-10-29
           path: 'repotests/dotnet-paket'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
+          repository: 'timheuer/SimpleFrameworkApp'
+          ref: '3169a4cf6f8a72cce1b0c9e69dcf630b8a94ed86'  # master as of 2026-10-29
+          path: 'repotests/SimpleFrameworkApp'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
           repository: 'appthreat/blint'
-          ref: 'v1.0.34'
+          ref: 'c53fb658062cddba255b3febaf90e6b8e97bd77f'  # v1.0.34 as of 2026-10-29
           path: 'repotests/blint'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'hoolicorp/java-sec-code'
+          ref: '7f7f02a9e030736dd4ef4fa657511b26c4c5c016'  # master as of 2026-10-29
           path: 'repotests/java-sec-code'
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'DefectDojo/django-DefectDojo'
-          ref: '2.28.2'
+          ref: '8b43e6750576adb93476a52fc937f009211ba4d7'  # 2.28.2 as of 2026-10-29
           path: 'repotests/django-DefectDojo'
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'googleprojectzero/Jackalope'
+          ref: '8fb27c9039c10a53639455d22ac4b2158d2256e3'  # main as of 2026-10-29
           path: 'repotests/Jackalope'
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
+          repository: 'google/leveldb'
+          ref: '99b3c03b3284f5886f9ef9a4ef703d57373e61be'  # 1.23 as of 2026-10-29
+          path: 'repotests/leveldb'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
           repository: 'hritik14/broken-mvn-wrapper'
+          ref: '4b46d946495c543cd54a120bc35abbec64bfef93'  # main as of 2026-10-29
           path: 'repotests/broken-mvn-wrapper'
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'microsoft/dotnet-podcasts'
+          ref: '5ee8be2990b81eb681bbd100875c263aaa5ab68a'  # main as of 2026-10-29
           path: 'repotests/dotnet-podcasts'
-      - uses: dtolnay/rust-toolchain@stable
-      - name: repotests evidence
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'microsoft/react-native-windows'
+          ref: 'fe83d8920a84830809e2e50d08253307f1008731'  # main as of 2026-10-29
+          path: 'repotests/react-native-windows'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'oracle/dbt-oracle'
+          path: 'repotests/dbt-oracle'
+          ref: '5eade6efbef8c4290e49a93251d0e338a235b8cf'  # v1.7.6 as of 2026-10-29
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'fortra/impacket'
+          path: 'repotests/impacket'
+          ref: '647d7be7cb1328ea69340d3b689693220cd5762f'  # impacket_0_9_20 as of 2026-10-29
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'AppThreat/vulnerability-db'
+          path: 'repotests/vulnerability-db'
+          ref: 'f63d2d10adf4caef8a4fa6f8cee848f5200045da'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'owasp-dep-scan/blint'
+          path: 'repotests/blint'
+          ref: '4409243d442d931ad58ffd40dd5422094245f0e5'  # v2.2.2 as of 2026-10-29
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'malice00/cdxgen-expo-test'
+          ref: 'd4c738b9b1b0d3ecebd19ac9bfc07efbf8567c1e'  # main as of 2026-10-29
+          path: 'repotests/expo-test'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'malice00/cdxgen-cocoapods-test'
+          ref: 'df061499ca5420f565d14493285cf978b5f4c789'  # main as of 2026-10-29
+          path: 'repotests/cocoapods-test'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: runner.os != 'Windows'
+        with:
+          persist-credentials: false
+          repository: 'elastic/elasticsearch'
+          ref: '93df2aa58d3582f000fa78c9e116ee6e0ca4f2ce'  # main as of 2026-10-29
+          path: 'repotests/elasticsearch'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'quarkusio/quarkus-quickstarts'
+          path: 'repotests/quarkus-quickstarts'
+          ref: 'a13c0b8aa0882e3310caf19874cede140ebfdd7a'  # 3.17.3 as of 2026-10-29
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'quarkusio/quarkus-quickstarts'
+          path: 'repotests/quarkus-quickstarts-4'
+          ref: '28076cfc10b3c179a92157dc98580550b1dfbed7'  # 4.0.1 as of 2026-11-27
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: matrix.os != 'windows-latest'
+        with:
+          persist-credentials: false
+          repository: 'bionomia/bionomia'
+          path: 'repotests/bionomia'
+          ref: '5ada8b5f4a5f68561a7195e2badc2f744dc4676e'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'MaibornWolff/SecObserve'
+          path: 'repotests/SecObserve'
+          ref: '4e0fbed513619ec0bcdd9fece36b9467adf55617'  # v1.28.0 as of 2026-10-29
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'SeanyCash/TwinCAT_CNC'
+          path: 'repotests/TwinCAT_CNC'
+          ref: '0e1020338c10cf77249aeaff34520f9516816167'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'com-lihaoyi/mill'
+          path: 'repotests/mill'
+          ref: '4c6a548c940ba3bd9cd6d64540281d57892fe07a'  # 0.12.10 as of 2026-10-29
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: matrix.os != 'windows-latest'
+        with:
+          persist-credentials: false
+          repository: 'ngudbhav/rails-api-boilerplate'
+          ref: 'bd1c947ae3fe2f5a56cb0c4adf66ff8b37b84311'  # main as of 2026-10-29
+          path: 'repotests/rails-api-boilerplate'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'eclipse-theia/theia-ide'
+          path: 'repotests/theia-ide'
+          ref: 'e59df875d5ab1389346510c23c2da321a14accc5'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'tndrle/node-sqlite3-wasm'
+          path: 'repotests/node-sqlite3-wasm'
+          ref: 'a4dacad118005a082f3b1544056896d99f3f22d8'
+      - name: Install Rust v1.98.0
+        run: rustup toolchain install 1.98.0 || true
+      - name: Install Rust v1.100.0
+        run: rustup toolchain install 1.100.0 || true
+      - name: setup sdkman
         run: |
-          bin/cdxgen.js -p -t js --no-recurse -o bomresults/bom.json --evidence .
+          curl -s "https://get.sdkman.io" | bash
+        if: runner.os != 'Windows' && matrix.os != 'macos-15'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
+        with:
+          dotnet-version: '11.0.x'
+          cache: false
+        env:
+          # The self-hosted runner user cannot create the default
+          # /usr/share/dotnet, so install into the runner tool cache there;
+          # the empty string keeps the platform default elsewhere
+          DOTNET_INSTALL_DIR: ${{ matrix.os == 'self-hosted-ubuntu' && format('{0}/dotnet', runner.tool_cache) || '' }}
+        if: runner.os != 'Windows'
+      - name: Setup dotnet 11 SDK
+        # setup-dotnet extracts the Windows SDK archive with tar, and the
+        # msys2 tar that the Ruby toolchain puts first in PATH reads C:\ as a
+        # remote host, so install the official zip from the CDN instead
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $meta = Invoke-RestMethod 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/11.0/releases.json'
+          $release = $meta.releases | Where-Object { $_.sdks } | Select-Object -First 1
+          $sdk = $release.sdks | Select-Object -First 1
+          $asset = $sdk.files | Where-Object { $_.rid -eq 'win-x64' -and $_.name -like '*.zip' } | Select-Object -First 1
+          $dest = "$env:RUNNER_TOOL_CACHE\dotnet"
+          $zip = "$env:RUNNER_TEMP\dotnet-sdk-win-x64.zip"
+          Invoke-WebRequest -Uri $asset.url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content $env:GITHUB_PATH $dest
+          Add-Content $env:GITHUB_ENV "DOTNET_ROOT=$dest"
+          Write-Host "Installed $($sdk.version)"
+          & "$dest\dotnet.exe" --list-sdks
+      - name: setup rbenv
+        run: |
+          git clone https://github.com/rbenv/rbenv.git --depth=1 ~/.rbenv
+          echo 'export PATH="~/.rbenv/bin:$PATH"' >> ~/.bashrc
+          echo 'eval "$(~/.rbenv/bin/rbenv init - bash)"' >> ~/.bashrc
+          source ~/.bashrc
+          mkdir -p "~/.rbenv/plugins"
+          git clone https://github.com/rbenv/ruby-build.git --depth=1 "~/.rbenv/plugins/ruby-build"
+        if: runner.os != 'Windows' && matrix.os != 'self-hosted-ubuntu'
+      - name: repotests basic-ftp
+        run: |
+          FETCH_LICENSE=false bin/cdxgen.js -t js repotests/basic-ftp -o bomresults/basic-ftp.json --fail-on-error
+          rm -rf repotests/basic-ftp || true
+        shell: bash
+      - name: repotests llama-node
+        run: |
+          FETCH_LICENSE=false bin/cdxgen.js -t js repotests/llama-node -o bomresults/llama-node.json --fail-on-error
+          rm -rf repotests/llama-node || true
+        shell: bash
+      - name: repotests RSSHub
+        run: |
+          FETCH_LICENSE=false bin/cdxgen.js -t nodejs22 repotests/RSSHub -o bomresults/RSSHub.json --fail-on-error
+          rm -rf repotests/RSSHub || true
         shell: bash
       - name: repotests java-sec-code
         run: |
-          bin/cdxgen.js -p -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-1.json
-          bin/cdxgen.js -p -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-2.json --author foo --author bar
-          bin/cdxgen.js -p -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-3.json --required-only
-          bin/cdxgen.js -p -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-4.json --filter postgres --filter json
-          bin/cdxgen.js -p -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-5.json --only spring
-          bin/cdxgen.js -p -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-6.json --deep --evidence
-          bin/cdxgen.js -p -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-7.json --profile research --export-proto
-          bin/cdxgen.js -p -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-8.json --profile license-compliance
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-1.json --include-formulation --include-crypto --fail-on-error
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-1.spdx.json --format spdx --fail-on-error
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-2.json --author foo --author bar --standard asvs-4.0.3
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-3.json --required-only --fail-on-error
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-4.json --filter postgres --filter json
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-5.json --only spring --fail-on-error
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-6.json --deep --evidence
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-7.json --profile research --spec-version 1.6 --export-proto
+          node bin/convert.js -i bomresults/bom-java-sec-code-7.json -o bomresults/bom-java-sec-code-7.spdx.json
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-11.json --spec-version 1.7 --fail-on-error
+          node bin/convert.js -i bomresults/bom-java-sec-code-11.json -o bomresults/bom-java-sec-code-11.spdx.json
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-8.json --profile license-compliance
+          bin/cdxgen.js -t java -t github repotests/java-sec-code -o bomresults/bom-java-sec-code-9.json
+          bin/cdxgen.js -t java -exclude-type js repotests/java-sec-code -o bomresults/bom-java-sec-code-10.json
+          bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-release-notes.json --include-release-notes --release-notes-current-tag v1.0.0 --release-notes-previous-tag v0.9.0 --fail-on-error
+          jq -e 'any(.metadata.tools.components[]; .group == "@cdxgen" and .name == "cdxgen" and (.releaseNotes.type != null) and (.releaseNotes.title != null) and (.releaseNotes.description != null) and (.releaseNotes.timestamp != null) and ((.releaseNotes.tags | length) >= 1) and (.releaseNotes.resolves | type == "array"))' bomresults/bom-java-sec-code-release-notes.json
         shell: bash
+      - name: repotests quarkus-quickstarts
+        run: |
+          bin/cdxgen.js -r -t quarkus repotests/quarkus-quickstarts -o bomresults/bom-quarkus-quickstarts-quarkus.json --no-recurse --fail-on-error
+          rm -rf repotests/quarkus-quickstarts || true
+        shell: bash
+      - name: repotests quarkus-quickstarts 4.0.1
+        run: |
+          # Quarkus 4 moved to Jackson 3 under the tools.jackson group. The
+          # assertion fails the job when the Jackson 3 identity is lost, for
+          # example to the Jackson 2 vendor alias.
+          bin/cdxgen.js -r -t quarkus repotests/quarkus-quickstarts-4 -o bomresults/bom-quarkus-quickstarts-4-quarkus.json --no-recurse --fail-on-error
+          jq -e 'any(.components[]; (.purl // "") | test("^pkg:maven/tools\\.jackson\\.core/jackson-databind@3"))' bomresults/bom-quarkus-quickstarts-4-quarkus.json
+          rm -rf repotests/quarkus-quickstarts-4 || true
+        shell: bash
+      - name: repotests evidence
+        run: |
+          # cdxgen's own BOM. Its evidence is not sliced here: by this step the
+          # workspace also holds the repositories cloned above, and astgen's
+          # type pass alone over cdxgen's largest modules outlasts atom's time
+          # limit (cdxgen issue #4436).
+          bin/cdxgen.js -t js --no-recurse -o bomresults/bom.json .
+          # --evidence end to end, on a project atom slices in minutes. cdxgen
+          # only warns when atom fails, and its own babel pass adds usage
+          # evidence either way, so atom's usages slices are asserted directly.
+          FETCH_LICENSE=false bin/cdxgen.js -t js --no-recurse -o bomresults/bom-ts-evidence.json --evidence --usages-slices-file bomresults/ts-usages.slices.json repotests/shiftleft-ts-example
+          jq -e 'any(.components[]; .name == "express" and ((.evidence.occurrences // []) | length) > 0)' bomresults/bom-ts-evidence.json
+          jq -e '[(.objectSlices // [])[] | select(.fullName and .fullName != "<empty>")] | length >= 20' bomresults/ts-usages.slices.json
+          # astgen appends a record to astgen_manifest.jsonl beside the ASTs that
+          # atom caches under .chen/astgen in the scanned repository, naming the
+          # engine that wrote the JavaScript type maps. Every runner in this
+          # matrix has a parsa platform package, so the engine must be native.
+          jq -s -e 'any(.[]; .kind == "types" and .engine == "native" and ((.binary // "") | test("parsa-(linux|darwin|win32)-(x64|arm64)")))' repotests/shiftleft-ts-example/.chen/astgen/*/astgen_manifest.jsonl
+        shell: bash
+      - name: repotests tracebom
+        run: |
+          bash test/repotests/dynamic-smoke/test.sh
+        shell: bash
+        if: runner.os != 'Windows' && matrix.os != 'macos-15'
+      - name: repotests python issues
+        run: |
+          bin/cdxgen.js -t python test/data/issue-2069 -o bomresults/issue-2069.json --fail-on-error --include-regex "requirements.txt"
+          bin/cdxgen.js -t python test/data/issue-2069 -o bomresults/issue-2069.json --include-regex "poetry.lock"
+          bin/cdxgen.js -t python test/data/pylock-named -o bomresults/pylock-named.json --fail-on-error
+          bin/cdxgen.js -t python test/data/pixi-workspace-repotest -o bomresults/pixi-workspace-repotest.json --fail-on-error
+          bin/cdxgen.js -t python test/data/issue-2069 -o bomresults/issue-2069.json --fail-on-error -p
+          bin/cdxgen.js -t python test/data/issue-2069 -o bomresults/issue-2069.json --only fastapi --only google --fail-on-error -p
+          bin/cdxgen.js -t python test/data/issue-2082 -o bomresults/issue-2082.json --fail-on-error -p
+          bin/cdxgen.js -t python test/data/issue-2082 -o bomresults/issue-2082.json --fail-on-error --only fastapi --only aio -p
+          bin/cdxgen.js -t python test/data/issue-2069 -o bomresults/issue-2069.json --fail-on-error --technique manifest-analysis -p
+          bin/cdxgen.js -t python test/data/issue-2082 -o bomresults/issue-2082.json --fail-on-error --technique manifest-analysis -p
+          bin/cdxgen.js -t python test/data/issue-2069 -o bomresults/issue-2069.json --fail-on-error --lifecycle pre-build -p
+          bin/cdxgen.js -t python test/data/issue-2082 -o bomresults/issue-2082.json --fail-on-error --lifecycle pre-build -p
+          jq -e '.metadata.component.name == "pixi-workspace-repotest" and .metadata.component.version == "0.1.0"' bomresults/pixi-workspace-repotest.json
+          jq -e 'any(.components[]; .purl == "pkg:conda/python@3.12.7?build=h9e4cc4f_0_cpython&channel=conda-forge&subdir=linux-64&type=conda")' bomresults/pixi-workspace-repotest.json
+        shell: bash
+        env:
+          CDXGEN_DEBUG_MODE: debug
       - name: repotests django-DefectDojo
         run: |
-          bin/cdxgen.js -p -t python repotests/django-DefectDojo -o bomresults/django-DefectDojo.json --deep --evidence
+          bin/cdxgen.js -t python repotests/django-DefectDojo -o bomresults/django-DefectDojo-safe.json --feature-flags safe-pip-install --fail-on-error
         shell: bash
-      - name: repotests shiftleft-java-example
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: repotests blint (--no-install-deps)
         run: |
-          bin/cdxgen.js -p -r -t java repotests/shiftleft-java-example -o bomresults/bom-java.json --generate-key-and-sign
-          node bin/evinse.js -i bomresults/bom-java.json -o bomresults/bom-java.evinse.json -l java --with-data-flow -p repotests/shiftleft-java-example
-          SBOM_SIGN_ALGORITHM=RS512 SBOM_SIGN_PRIVATE_KEY=bomresults/private.key SBOM_SIGN_PUBLIC_KEY=bomresults/public.key bin/cdxgen.js -p -r -t github repotests/shiftleft-java-example -o bomresults/bom-github.json
+          python -m pip install poetry || true
+          bin/cdxgen.js -t python repotests/blint -o bomresults/blint-req1.json --no-install-deps --fail-on-error
         shell: bash
-      - name: repotests shiftleft-ts-example
+        env:
+          CDXGEN_DEBUG_MODE: verbose
+      - name: repotests blint
         run: |
-          FETCH_LICENSE=false bin/cdxgen.js -p -t js repotests/shiftleft-ts-example -o bomresults/bom-ts-1.json --validate
-          node bin/evinse.js -i bomresults/bom-ts-1.json -o bomresults/bom-ts.evinse.json -l javascript --with-data-flow -p repotests/shiftleft-ts-example
-          FETCH_LICENSE=true bin/cdxgen.js -p -t js repotests/shiftleft-ts-example --required-only -o bomresults/bom-ts-2.json --validate
-          FETCH_LICENSE=1 bin/cdxgen.js -p -r -t js repotests/shiftleft-ts-example -o bomresults/bom-ts-3.json --validate
+          bin/cdxgen.js -t python repotests/blint -o bomresults/blint-req2.json --required-only --fail-on-error
+          bin/cdxgen.js -t python repotests/blint -o bomresults/blint-research.json --profile research --fail-on-error
         shell: bash
-      - name: repotests meetingsdk-vuejs-sample
+      - name: repotests blint (no lock)
         run: |
-          FETCH_LICENSE=false bin/cdxgen.js -p -t js repotests/meetingsdk-vuejs-sample -o bomresults/bom-vue.json
-          node bin/evinse.js -i bomresults/bom-vue.json -o bomresults/bom-vue.evinse.json -l javascript --with-data-flow -p repotests/meetingsdk-vuejs-sample
+          rm repotests/blint/poetry.lock
+          bin/cdxgen.js -t python repotests/blint -o bomresults/blint-req3.json--fail-on-error
         shell: bash
-      - name: repotests sveltejs-examples
+        env:
+          CDXGEN_DEBUG_MODE: verbose
+      - name: repotests dbt-oracle
         run: |
-          CDXGEN_DEBUG_MODE=debug ASTGEN_IGNORE_DIRS="" FETCH_LICENSE=false bin/cdxgen.js -p -t js repotests/sveltejs-examples -o bomresults/bom-svelte.json
-          CDXGEN_DEBUG_MODE=debug ASTGEN_IGNORE_DIRS="" node bin/evinse.js -i bomresults/bom-svelte.json -o bomresults/bom-svelte.evinse.json -l javascript --with-data-flow -p repotests/sveltejs-examples
-          CDXGEN_DEBUG_MODE=debug ASTGEN_IGNORE_DIRS="" node bin/evinse.js -i bomresults/bom-svelte.json -o bomresults/bom-svelte.evinse.json -l javascript --with-reachables -p repotests/sveltejs-examples
+          bin/cdxgen.js -t python repotests/dbt-oracle -o bomresults/dbt-oracle.json --deep --spec-version 1.6 --fail-on-error
+          rm -rf repotests/dbt-oracle || true
         shell: bash
-      - name: repotests shiftleft-go-example
+      - name: repotests impacket
         run: |
-          FETCH_LICENSE=false bin/cdxgen.js -p -r -t go repotests/shiftleft-go-example -o bomresults/bom-go.json --validate --export-proto
+          bin/cdxgen.js -t python repotests/impacket -o bomresults/impacket.json --fail-on-error --bom-audit
+          rm -rf repotests/impacket || true
         shell: bash
+      - name: repotests vulnerability-db MCP
+        run: |
+          bin/cdxgen.js -t python repotests/vulnerability-db/packages/mcp-server-vdb -o bomresults/vulnerability-db-mcp.json --fail-on-error --bom-audit --bom-audit-categories mcp-server
+          jq -e 'any(.services[]; .name == "appthreat-vulnerability-db" and any((.properties // [])[]; .name == "cdx:mcp:inventorySource" and .value == "source-code-analysis") and any((.properties // [])[]; .name == "cdx:mcp:officialSdk" and .value == "true") and any((.properties // [])[]; .name == "cdx:mcp:transport" and (.value | contains("stdio"))))' bomresults/vulnerability-db-mcp.json
+          jq -e 'any(.components[]; .name == "search_by_purl_like" and any((.properties // [])[]; .name == "cdx:mcp:role" and .value == "tool"))' bomresults/vulnerability-db-mcp.json
+          jq -e 'any(.components[]; .name == "CVE Information" and any((.properties // [])[]; .name == "cdx:mcp:role" and .value == "resource"))' bomresults/vulnerability-db-mcp.json
+          rm -rf repotests/vulnerability-db || true
+        shell: bash
+#      - name: repotests pixi
+#        run: |
+#          mkdir pixi-sample
+#          cd pixi-sample
+#          curl -LO https://raw.githubusercontent.com/prefix-dev/pixi/main/pixi.lock
+#          curl -LO https://raw.githubusercontent.com/prefix-dev/pixi/main/pixi.toml
+#          cd ..
+#          bin/cdxgen.js -t python pixi-sample -o bomresults/bom-pixi.json -p --fail-on-error
+#        shell: bash
       - name: repotests vulnerable_net_core
         run: |
-          FETCH_LICENSE=true bin/cdxgen.js -p -r -t csharp repotests/vulnerable_net_core -o bomresults/bom-csharp2.json --validate
+          FETCH_LICENSE=true bin/cdxgen.js -r -t csharp repotests/vulnerable_net_core -o bomresults/bom-csharp2.json --include-formulation
+        shell: bash
+      - name: repotests TwinCAT_CNC
+        run: |
+          bin/cdxgen.js -r -t tsproj repotests/TwinCAT_CNC -o bomresults/bom-TwinCAT_CNC.json
+          rm -rf repotests/TwinCAT_CNC || true
         shell: bash
       - name: repotests Goatly.NET
         run: |
-          FETCH_LICENSE=false bin/cdxgen.js -p -r repotests/Goatly.NET -o bomresults/bom-csharp3.json --validate
+          FETCH_LICENSE=false bin/cdxgen.js -r repotests/Goatly.NET -o bomresults/bom-csharp3.json --include-formulation
         shell: bash
       - name: repotests DjanGoat
         run: |
-          FETCH_LICENSE=true bin/cdxgen.js -p -r -t python repotests/DjanGoat -o bomresults/bom-python.json --validate
+          FETCH_LICENSE=true bin/cdxgen.js -r -t python repotests/DjanGoat -o bomresults/bom-python.json --fail-on-error
         shell: bash
       - name: repotests Vulnerable-Web-Application
         run: |
-          bin/cdxgen.js -p -t php repotests/Vulnerable-Web-Application -o bomresults/bom-php-1.json --validate
-          bin/cdxgen.js -p -t php --no-recurse repotests/Vulnerable-Web-Application -o bomresults/bom-php-2.json --validate
+          bin/cdxgen.js -t php repotests/Vulnerable-Web-Application -o bomresults/bom-php-1.json --fail-on-error
+          # The research profile slices a tree of about 11,800 PHP files, all
+          # but 28 of them under the checked-in vendor/. atom treats vendor/ as
+          # dependency code, so the usages slice holds only the project's own
+          # files and none from vendor/; the run needs php on the runner.
+          if command -v php > /dev/null; then
+            bin/cdxgen.js -t php --no-recurse repotests/Vulnerable-Web-Application -o bomresults/bom-php-2.json --fail-on-error --profile research --usages-slices-file bomresults/php-usages.slices.json
+            jq -e '[(.objectSlices // [])[] | (.fileName // "")] | length > 0 and all(test("(^|[/\\\\])vendor[/\\\\]") | not)' bomresults/php-usages.slices.json
+          else
+            echo "Skipping the php research profile: it needs php on the runner."
+          fi
         shell: bash
+        env:
+          # Both atom runs of the research profile finished within 9 minutes
+          # on an emulated Windows VM.
+          ATOM_TIMEOUT: 1200000
+      # Ruby has no windows-specific behaviour to cover and the ruby scans are
+      # among the slowest legs on windows (cdxgen issue #4436 keeps ruby on
+      # linux and macos only).
       - name: repotests railsgoat
+        if: matrix.os != 'windows-latest'
         run: |
-          bin/cdxgen.js -p -r -t ruby repotests/railsgoat -o bomresults/bom-ruby.json --validate
+          bin/cdxgen.js -r -t ruby repotests/railsgoat -o bomresults/bom-ruby.json --fail-on-error --bom-audit
+          bin/cdxgen.js -r -t ruby repotests/railsgoat -o bomresults/bom-ruby.spdx.json --format spdx --fail-on-error
+          rm -rf repotests/railsgoat || true
+        shell: bash
+      - name: repotests bionomia
+        if: matrix.os != 'windows-latest'
+        run: |
+          bin/cdxgen.js -r -t ruby repotests/bionomia -o bomresults/bom-bionomia.json --fail-on-error
+          rm -rf repotests/bionomia || true
+        shell: bash
+      - name: repotests rails-api-boilerplate
+        if: matrix.os != 'windows-latest'
+        run: |
+          rm repotests/rails-api-boilerplate/.ruby-version
+          bin/cdxgen.js -r -t ruby repotests/rails-api-boilerplate -o bomresults/bom-boilerplate.json --profile research --fail-on-error
+          rm -rf repotests/rails-api-boilerplate || true
+        shell: bash
+      - name: repotests theia-ide
+        run: |
+          FETCH_LICENSE=false bin/cdxgen.js -t yarn repotests/theia-ide -o bomresults/bom-theia-ide.json --fail-on-error
+          rm -rf repotests/theia-ide || true
+        shell: bash
+      - name: repotests node-sqlite3-wasm
+        run: |
+          FETCH_LICENSE=false bin/cdxgen.js -t js repotests/node-sqlite3-wasm -o bomresults/node-sqlite3-wasm.json -p
+          rm -rf repotests/node-sqlite3-wasm || true
         shell: bash
       - name: repotests bazel-examples
+        if: matrix.os != 'windows-latest'
         run: |
-          bin/cdxgen.js -p -r -t java repotests/bazel-examples/java-maven -o bomresults/bom-bazel.json --validate
-        shell: bash
-      - name: repotests gallery
-        run: |
-          bin/cdxgen.js -p -r -t dart repotests/gallery -o bomresults/bom-pub.json --validate
+          bin/cdxgen.js -r -t java17 repotests/bazel-examples/java-maven -o bomresults/bom-bazel.json
+          rm -rf repotests/bazel-examples || true
         shell: bash
       - name: repotests ziggurat
         run: |
-          CDXGEN_DEBUG_MODE=debug bin/cdxgen.js -p -r -t clojure repotests/ziggurat -o bomresults/bom-clj.json --validate
+          CDXGEN_DEBUG_MODE=verbose bin/cdxgen.js -r -t clojure repotests/ziggurat -o bomresults/bom-clj.json --fail-on-error
+          rm -rf repotests/ziggurat || true
         shell: bash
       - name: repotests swift-markdown
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15' || matrix.os == 'self-hosted-ubuntu'
         run: |
-          CDXGEN_DEBUG_MODE=debug bin/cdxgen.js -p -r -t swift repotests/swift-markdown -o bomresults/bom-swift.json --validate
+          CDXGEN_DEBUG_MODE=verbose bin/cdxgen.js -r -t swift repotests/swift-markdown -o bomresults/bom-swift.json
+          CDXGEN_DEBUG_MODE=verbose bin/cdxgen.js -r -t swift repotests/swift-markdown -o bomresults/bom-swift.json --profile research
+          rm -rf repotests/swift-markdown || true
         shell: bash
-      - name: repotests microservices-demo
-        if: matrix.os == 'windows-latest'
+      - name: repotests swift evidence fixture
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-15'
         run: |
-          bin/cdxgen.js -p --no-recurse repotests/microservices-demo -o bomresults/bom-msd-1.json --validate
-          bin/cdxgen.js -p -r repotests/microservices-demo -o bomresults/bom-msd-2.json --validate
-          bin/cdxgen.js -p -r -t yaml-manifest repotests/microservices-demo -o bomresults/bom-yaml.json --validate
+          bin/cdxgen.js -t swift --evidence test/data/swift-evinse-demo -o bomresults/bom-swift-evinse.json --semantics-slices-file bomresults/swift-evinse.slices.json
+          # Occurrences come from the executable's sources only; the tests are not
+          # indexed. On macOS the bundled sourcekitten resolves references beyond
+          # the import line (ParsableCommand conformance, @Option), so a floor of
+          # three catches a regression to import-only evidence.
+          min_occurrences=1
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            min_occurrences=3
+          fi
+          jq -e --argjson min "$min_occurrences" 'any(.components[]; .name == "swift-argument-parser" and ((.evidence.occurrences // []) | length) >= $min and all((.evidence.occurrences // [])[]; .location | endswith("Sources/evinse-demo/main.swift")))' bomresults/bom-swift-evinse.json
+          # Packages only the tests use, and what they pull in, are optional
+          jq -e 'any(.components[]; .name == "swift-algorithms" and .scope == "optional")' bomresults/bom-swift-evinse.json
+          jq -e 'any(.components[]; .name == "swift-numerics" and .scope == "optional")' bomresults/bom-swift-evinse.json
+          jq -e 'all(.components[]; .name != "swift-argument-parser" or .scope != "optional")' bomresults/bom-swift-evinse.json
+          bin/cdxgen.js -t swift --evidence --required-only test/data/swift-evinse-demo -o bomresults/bom-swift-evinse-required.json --semantics-slices-file bomresults/swift-evinse-required.slices.json
+          jq -e 'any(.components[]; .name == "swift-argument-parser") and all(.components[]; .name != "swift-algorithms" and .name != "swift-numerics")' bomresults/bom-swift-evinse-required.json
         shell: bash
       - name: repotests openpbs
         run: |
-          bin/cdxgen.js -p -r -t c repotests/openpbs -o bomresults/bom-openpbs.json
+          bin/cdxgen.js -r -t c repotests/openpbs -o bomresults/bom-openpbs.json
+          bin/cdxgen.js -r -t c repotests/openpbs -o bomresults/bom-openpbs.json --min-confidence 0.4
+          bin/cdxgen.js -r -t c repotests/openpbs -o bomresults/bom-openpbs.json --technique manifest-analysis
+          rm -rf repotests/openpbs || true
         shell: bash
       - name: repotests Jackalope
         run: |
-          bin/cdxgen.js -p -r -t c repotests/Jackalope -o bomresults/bom-Jackalope.json
+          bin/cdxgen.js -r -t c repotests/Jackalope -o bomresults/bom-Jackalope.json --bom-audit
+          rm -rf repotests/Jackalope || true
+        shell: bash
+      - name: repotests leveldb
+        run: |
+          cmake -S repotests/leveldb -B repotests/leveldb/build -DLEVELDB_BUILD_TESTS=OFF -DLEVELDB_BUILD_BENCHMARKS=OFF
+          bin/cdxgen.js -r -t c repotests/leveldb -o bomresults/bom-leveldb.json --fail-on-error
+          jq -e '(.components | length) > 0' bomresults/bom-leveldb.json
+          jq -e 'all(.components[]; (.purl // "") | test("%24%7B|\\$\\{") | not)' bomresults/bom-leveldb.json
+          jq -e 'any(.components[]; (.purl // "") | startswith("pkg:github/google/"))' bomresults/bom-leveldb.json
+          rm -rf repotests/leveldb || true
         shell: bash
       - name: repotests ha-android
         run: |
-          cd repotests/ha-android && ./gradlew assembleDebug || true && cd ../..
+          cd repotests/ha-android
+          ./gradlew assembleDebug || true
+          ./gradlew --stop || true
+          cd "$GITHUB_WORKSPACE"
           bin/cdxgen.js -r -t java repotests/ha-android -o bomresults/bom-android.json
-          CDXGEN_DEBUG_MODE=debug bin/evinse.js -i bomresults/bom-android.json -o bomresults/bom-android.evinse.json -l java repotests/ha-android
+          CDXGEN_DEBUG_MODE=verbose bin/evinse.js -i bomresults/bom-android.json -o bomresults/bom-android.evinse.json -l java repotests/ha-android
+          (cd repotests/ha-android && ./gradlew --stop) || true
+          rm -rf repotests/ha-android || true
         shell: bash
       - name: repotests rust
         run: |
-          bin/cdxgen.js -p -r -t rust repotests/rs-rust -o bomresults/bom-rs-rust.json --validate
-          bin/cdxgen.js -p -r -t rust repotests/rs-cargo -o bomresults/bom-rs-cargo.json --validate
+          bin/cdxgen.js -r -t rust repotests/rs-rust -o bomresults/bom-rs-rust.json --exclude "**/tests/**" --fail-on-error
+          bin/cdxgen.js -r -t rust repotests/rs-cargo -o bomresults/bom-rs-cargo.json --exclude "**/tests/**" --fail-on-error
           cargo generate-lockfile --manifest-path repotests/rs-validator/validator/Cargo.toml
-          bin/cdxgen.js -p -r -t rust repotests/rs-validator -o bomresults/bom-rs-validator.json --validate
-          bin/cdxgen.js -p -r -t rust repotests/rs-axum -o bomresults/bom-rs-axum.json --validate
+          bin/cdxgen.js -r -t rust repotests/rs-validator -o bomresults/bom-rs-validator.json --fail-on-error
+          bin/cdxgen.js -r -t rust repotests/rs-axum -o bomresults/bom-rs-axum.json --fail-on-error
+          # The validator workspace pulls the hyphenated proc-macro2 crate
+          # through validator_derive, so a deep scan under Rust 1.100 proves
+          # the dep-info files of its new build directory layout are read and
+          # keyed by package name. RUSTUP_TOOLCHAIN pins every cargo call
+          # cdxgen makes, including the cargo check that writes the dep-info.
+          RUSTUP_TOOLCHAIN=1.100.0 bin/cdxgen.js -r -t rust repotests/rs-validator --deep -o bomresults/bom-rs-validator-deep.json
+          jq -e 'any(.components[]; .name == "proc-macro2" and ((.components // []) | length) > 0)' bomresults/bom-rs-validator-deep.json
+          jq -e 'any(.components[]; .name == "unicode-ident" and ((.components // []) | length) > 0)' bomresults/bom-rs-validator-deep.json
+          rm -rf repotests/rs-rust repotests/rs-cargo repotests/rs-validator repotests/rs-axum || true
+          rustup toolchain uninstall 1.98.0 || true
+          rustup toolchain uninstall 1.100.0 || true
         shell: bash
+        env:
+          CDXGEN_THINK_MODE: true
       - name: repotests dotnet-paket
         run: |
-          bin/cdxgen.js -p -r -t dotnet repotests/dotnet-paket -o bomresults/bom-dotnet-paket.json --validate
-          FETCH_LICENSE=true bin/cdxgen.js -p -r -t dotnet repotests/dotnet-paket -o bomresults/bom-dotnet-paket-2.json --validate
-          bin/cdxgen.js -p -r -t dotnet repotests/dotnet-podcasts -o bomresults/bom-dotnet-podcasts.json --profile research --export-proto
+          bin/cdxgen.js -r -t dotnet repotests/dotnet-paket -o bomresults/bom-dotnet-paket.json --deep
+          FETCH_LICENSE=true bin/cdxgen.js -r -t dotnet repotests/dotnet-paket -o bomresults/bom-dotnet-paket-2.json --fail-on-error
+          bin/cdxgen.js -r -t dotnet repotests/dotnet-podcasts -o bomresults/bom-dotnet-podcasts.json --fail-on-error
+          rm -rf repotests/dotnet-api-smoke
+          dotnet new webapi --no-https -o repotests/dotnet-api-smoke
+          cd repotests/dotnet-api-smoke
+          dotnet add package Newtonsoft.Json --version 13.0.3
+          cat > Program.cs <<'EOF'
+          using System.Security.Cryptography;
+          using System.Text;
+          using Microsoft.AspNetCore.Mvc;
+          using Newtonsoft.Json;
+
+          var builder = WebApplication.CreateBuilder(args);
+          builder.Services.AddControllers();
+          var app = builder.Build();
+          app.MapControllers();
+          app.MapGet("/api/ping", () => Results.Ok(new { Message = "pong" }));
+          app.Run();
+
+          [ApiController]
+          [Route("api/[controller]")]
+          public sealed class PodcastsController : ControllerBase
+          {
+              [HttpGet("{id}")]
+              public IActionResult Get(int id)
+              {
+                  var payload = JsonConvert.SerializeObject(new { Id = id, Name = "cdxgen" });
+                  var digest = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
+                  return Ok(new { payload, digest = Convert.ToHexString(digest) });
+              }
+          }
+          EOF
+          dotnet restore
+          cd "$GITHUB_WORKSPACE"
+          bin/cdxgen.js -r -t dotnet repotests/dotnet-api-smoke -o bomresults/bom-dotnet-api-smoke.json --profile research --spec-version 1.6 --export-proto
+          node --input-type=module <<'EOF'
+          import { existsSync, readFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          import { usageOccurrences } from "./lib/inventory/evidenceUtils.js";
+          import { resolveCdxgenPlugins } from "./lib/inventory/plugins.js";
+          import { validateBom } from "./lib/validator/bomValidator.js";
+
+          // dosai ships in the optional plugins-bin package, so its evidence can
+          // only be asserted when the binary resolved for this platform.
+          const { pluginsDir } = resolveCdxgenPlugins();
+          const hasDosai =
+            Boolean(pluginsDir) && existsSync(join(pluginsDir, "dosai"));
+
+          const bomFile = "bomresults/bom-dotnet-api-smoke.json";
+          const bom = JSON.parse(readFileSync(bomFile, "utf-8"));
+          const dosaiTool = bom.metadata?.tools?.components?.some(
+            (component) => component.name === "dosai",
+          );
+          const services = bom.services || [];
+          const components = bom.components || [];
+          // Declaration occurrences, the manifests an unused component is
+          // declared by, are no proof that dosai observed the component.
+          const occurrenceComponents = components.filter(
+            (component) => usageOccurrences(component).length > 0,
+          );
+          const dllOccurrences = occurrenceComponents.flatMap((component) =>
+            usageOccurrences(component).filter((occurrence) =>
+              String(occurrence.location || "").toLowerCase().endsWith(".dll"),
+            ),
+          );
+          const cryptoAssets = components.filter(
+            (component) => component.type === "cryptographic-asset",
+          );
+          const duplicateServices =
+            services.length -
+            new Set(services.map((service) => JSON.stringify(service))).size;
+          const serviceLeaks = JSON.stringify(services).match(
+            /sig=|access_token|client_secret|InternalPolicyName/i,
+          );
+          const schemaValid = validateBom(bom);
+
+          if (!schemaValid) {
+            throw new Error("dotnet-api-smoke BOM is not schema-valid");
+          }
+          if (hasDosai && !dosaiTool) {
+            throw new Error("Expected dosai tool metadata in deep .NET BOM");
+          }
+          if (hasDosai && services.length < 1) {
+            throw new Error(
+              "Expected dosai ApiEndpoints to produce SaaSBOM services",
+            );
+          }
+          if (duplicateServices !== 0) {
+            throw new Error(
+              `Expected unique services, found ${duplicateServices} duplicates`,
+            );
+          }
+          if (serviceLeaks) {
+            throw new Error(
+              `Service metadata appears to leak sensitive endpoint/auth data: ${serviceLeaks[0]}`,
+            );
+          }
+          if (hasDosai && occurrenceComponents.length < 1) {
+            throw new Error("Expected dosai PackageReachability occurrence evidence");
+          }
+          if (dllOccurrences.length) {
+            throw new Error(
+              `Expected source-only occurrence evidence, found ${dllOccurrences.length} DLL locations`,
+            );
+          }
+          if (hasDosai && cryptoAssets.length < 1) {
+            throw new Error(
+              "Expected dosai crypto analysis to produce CBOM components under research profile",
+            );
+          }
+          if (!cryptoAssets.every((component) => !component.purl)) {
+            throw new Error("Cryptographic assets must not have purls");
+          }
+          // A project's purl carries the version it builds as, never a
+          // "latest" placeholder, and a package's purl names its own version.
+          const projects = [
+            bom.metadata?.component,
+            ...(bom.metadata?.component?.components || []),
+          ].filter(Boolean);
+          for (const component of [...projects, ...components]) {
+            if (!component.purl?.startsWith("pkg:nuget/")) {
+              continue;
+            }
+            if (component.purl.endsWith("@latest")) {
+              throw new Error(`Placeholder version in ${component.purl}`);
+            }
+            const purlVersion = component.purl.includes("@")
+              ? decodeURIComponent(component.purl.split("@").pop())
+              : undefined;
+            if (purlVersion !== component.version) {
+              throw new Error(
+                `${component.purl} disagrees with version ${component.version}`,
+              );
+            }
+          }
+          console.log(
+            JSON.stringify({
+              hasDosai,
+              dosaiTool,
+              services: services.length,
+              occurrenceComponents: occurrenceComponents.length,
+              cryptoAssets: cryptoAssets.length,
+            }),
+          );
+          EOF
+          # The first scan left deps.slices.json in the project. An edit that
+          # removes the only call sites of a package must not be masked by
+          # that slice: the second scan finds it older than the sources and
+          # regenerates it, so the occurrences of the removed call sites
+          # disappear (issue 4675).
+          cd repotests/dotnet-api-smoke
+          cat > Program.cs <<'EOF'
+          using Microsoft.AspNetCore.Mvc;
+
+          var builder = WebApplication.CreateBuilder(args);
+          builder.Services.AddControllers();
+          var app = builder.Build();
+          app.MapControllers();
+          app.MapGet("/api/ping", () => Results.Ok(new { Message = "pong" }));
+          app.Run();
+          EOF
+          dotnet build -v q --nologo
+          cd "$GITHUB_WORKSPACE"
+          bin/cdxgen.js -r -t dotnet repotests/dotnet-api-smoke -o bomresults/bom-dotnet-api-smoke-edited.json --evidence --spec-version 1.6
+          node --input-type=module <<'EOF'
+          import { existsSync, readFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          import { usageOccurrences } from "./lib/inventory/evidenceUtils.js";
+          import { resolveCdxgenPlugins } from "./lib/inventory/plugins.js";
+
+          // dosai ships in the optional plugins-bin package, so the stale
+          // slice can only be asserted when the binary resolved for this
+          // platform.
+          const { pluginsDir } = resolveCdxgenPlugins();
+          const hasDosai =
+            Boolean(pluginsDir) && existsSync(join(pluginsDir, "dosai"));
+          if (!hasDosai) {
+            console.log("Skipping the stale deps slice check: no dosai.");
+          } else {
+            const bom = JSON.parse(
+              readFileSync(
+                "bomresults/bom-dotnet-api-smoke-edited.json",
+                "utf-8",
+              ),
+            );
+            const newtonsoft = (bom.components || []).find((component) =>
+              String(component.purl || "").startsWith(
+                "pkg:nuget/Newtonsoft.Json@",
+              ),
+            );
+            const occurrences = usageOccurrences(newtonsoft);
+            if (occurrences.length) {
+              throw new Error(
+                `Expected no use-site occurrences for the removed Newtonsoft.Json call sites after the edit, found ${occurrences.length}: ${JSON.stringify(occurrences)}`,
+              );
+            }
+          }
+          EOF
+          bin/cdxgen.js -r -t dotnet repotests/react-native-windows -o bomresults/bom-react-native-windows.json
+          rm -rf repotests/dotnet-paket repotests/dotnet-podcasts repotests/react-native-windows repotests/dotnet-api-smoke || true
         shell: bash
+      - name: repotests dotnet VB and F# dosai evidence
+        run: |
+          rm -rf repotests/dotnet-language-smoke
+          mkdir -p repotests/dotnet-language-smoke
+          dotnet new console -lang VB -o repotests/dotnet-language-smoke/vbapp
+          cd repotests/dotnet-language-smoke/vbapp
+          dotnet add package Newtonsoft.Json --version 13.0.3
+          cat > Program.vb <<'EOF'
+          Imports System
+          Imports System.Security.Cryptography
+          Imports System.Text
+          Imports Newtonsoft.Json
+
+          Module Program
+              Sub Main(args As String())
+                  Dim payload = New With {.Name = "cdxgen", .Language = "vb"}
+                  Dim json = JsonConvert.SerializeObject(payload)
+                  Console.WriteLine(SHA256.HashData(Encoding.UTF8.GetBytes(json)))
+              End Sub
+          End Module
+          EOF
+          dotnet restore
+          cd "$GITHUB_WORKSPACE"
+
+          dotnet new console -lang "F#" -o repotests/dotnet-language-smoke/fsapp
+          cd repotests/dotnet-language-smoke/fsapp
+          dotnet add package Newtonsoft.Json --version 13.0.3
+          cat > Program.fs <<'EOF'
+          open System
+          open System.Security.Cryptography
+          open System.Text
+          open Newtonsoft.Json
+
+          type Payload = { Name: string; Language: string }
+
+          [<EntryPoint>]
+          let main _ =
+              let payload = { Name = "cdxgen"; Language = "fsharp" }
+              let json = JsonConvert.SerializeObject(payload)
+              let digest = SHA256.HashData(Encoding.UTF8.GetBytes(json))
+              printfn "%s:%s" json (Convert.ToHexString(digest))
+              0
+          EOF
+          dotnet restore
+          cd "$GITHUB_WORKSPACE"
+
+          bin/cdxgen.js -t visualbasic repotests/dotnet-language-smoke/vbapp -o bomresults/bom-dotnet-vb-research.json --profile research --spec-version 1.6 --fail-on-error
+          node bin/evinse.js -i bomresults/bom-dotnet-vb-research.json -o bomresults/bom-dotnet-vb-research.evinse.json -l vbnet --profile research repotests/dotnet-language-smoke/vbapp
+          bin/cdxgen.js -t fs repotests/dotnet-language-smoke/fsapp -o bomresults/bom-dotnet-fs-research.json --profile research --spec-version 1.6 --fail-on-error
+          node bin/evinse.js -i bomresults/bom-dotnet-fs-research.json -o bomresults/bom-dotnet-fs-research.evinse.json -l "f#" --profile research repotests/dotnet-language-smoke/fsapp
+
+          node --input-type=module <<'EOF'
+          import { existsSync, readFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          import { resolveCdxgenPlugins } from "./lib/inventory/plugins.js";
+          import { validateBom } from "./lib/validator/bomValidator.js";
+
+          // dosai ships in the optional plugins-bin package, so its evidence can
+          // only be asserted when the binary resolved for this platform.
+          const { pluginsDir } = resolveCdxgenPlugins();
+          const hasDosai =
+            Boolean(pluginsDir) && existsSync(join(pluginsDir, "dosai"));
+
+          for (const [language, bomFile, evinseFile] of [
+            [
+              "vb",
+              "bomresults/bom-dotnet-vb-research.json",
+              "bomresults/bom-dotnet-vb-research.evinse.json",
+            ],
+            [
+              "fsharp",
+              "bomresults/bom-dotnet-fs-research.json",
+              "bomresults/bom-dotnet-fs-research.evinse.json",
+            ],
+          ]) {
+            for (const file of [bomFile, evinseFile]) {
+              const bom = JSON.parse(readFileSync(file, "utf-8"));
+              const components = bom.components || [];
+              const occurrenceComponents = components.filter(
+                (component) =>
+                  (component.evidence?.occurrences || []).length > 0,
+              );
+              const cryptoAssets = components.filter(
+                (component) => component.type === "cryptographic-asset",
+              );
+              const dosaiTool = bom.metadata?.tools?.components?.some(
+                (component) => component.name === "dosai",
+              );
+              const newtonsoft = components.find((component) =>
+                component.purl?.startsWith("pkg:nuget/Newtonsoft.Json@"),
+              );
+              const dllOccurrences = occurrenceComponents.flatMap((component) =>
+                (component.evidence?.occurrences || []).filter((occurrence) =>
+                  String(occurrence.location || "")
+                    .toLowerCase()
+                    .endsWith(".dll"),
+                ),
+              );
+              if (!validateBom(bom)) {
+                throw new Error(`${language} ${file} is not schema-valid`);
+              }
+              if (hasDosai && !dosaiTool) {
+                throw new Error(`${language} ${file} missing dosai tool metadata`);
+              }
+              if (!newtonsoft) {
+                throw new Error(`${language} ${file} missing Newtonsoft.Json`);
+              }
+              if (hasDosai && !occurrenceComponents.length) {
+                throw new Error(`${language} ${file} missing occurrence evidence`);
+              }
+              if (hasDosai && !cryptoAssets.length) {
+                throw new Error(`${language} ${file} missing crypto assets`);
+              }
+              if (dllOccurrences.length) {
+                throw new Error(`${language} ${file} has DLL occurrences`);
+              }
+              if (cryptoAssets.some((component) => component.purl)) {
+                throw new Error(`${language} ${file} crypto asset has purl`);
+              }
+              console.log(
+                JSON.stringify({
+                  language,
+                  file,
+                  components: components.length,
+                  occurrenceComponents: occurrenceComponents.length,
+                  cryptoAssets: cryptoAssets.length,
+                }),
+              );
+            }
+          }
+          EOF
+          rm -rf repotests/dotnet-language-smoke || true
+        shell: bash
+      - name: repotests SimpleFrameworkApp
+        run: |
+          bin/cdxgen.js -r -t dotnet-framework repotests/SimpleFrameworkApp -o bomresults/bom-dotnet-framework.json --bom-audit
+          rm -rf repotests/SimpleFrameworkApp || true
+          dotnet nuget locals all --clear || true
+        shell: bash
+      # JDK 21 for the gradle steps below (expo-test). The scala repotests that
+      # originally needed it moved to the dedicated scala-repotests job.
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
       - name: repotests blint
         run: |
-          bin/cdxgen.js -p -t python repotests/blint -o bomresults/bom-blint.json
-          bin/cdxgen.js -p -t python repotests/blint -o bomresults/bom-blint-deep.json --deep
-          bin/cdxgen.js -p -t java repotests/broken-mvn-wrapper -o bomresults/bom-broken-mvn-wrapper.json
+          bin/cdxgen.js -t python repotests/blint -o bomresults/bom-blint.json --fail-on-error
+          bin/cdxgen.js -t python repotests/blint -o bomresults/bom-blint-deep.json --deep
+          bin/cdxgen.js -t java repotests/broken-mvn-wrapper -o bomresults/bom-broken-mvn-wrapper.json
+          rm -rf repotests/blint repotests/broken-mvn-wrapper || true
+        shell: bash
+      - name: repotests expo mac
+        if: matrix.os == 'macos-15'
+        run: |
+          cd repotests/expo-test && npm ci --legacy-peer-deps && cd ios && pod install && cd "$GITHUB_WORKSPACE"
+                                                                                                  bin/cdxgen.js -t cocoapods                  repotests/expo-test -o bomresults/bom-expo-cocoapods.json
+          COCOA_MERGE_SUBSPECS=false                                                              bin/cdxgen.js -t cocoapods                  repotests/expo-test -o bomresults/bom-expo-cocoapods-subs.json
+                                     COCOA_RESOLVE_FROM_NODE=false                                bin/cdxgen.js -t cocoapods                  repotests/expo-test -o bomresults/bom-expo-cocoapods-no-node.json
+                                                                                                  bin/cdxgen.js              -t gradle        repotests/expo-test -o bomresults/bom-expo-gradle.json
+                                                                   GRADLE_RESOLVE_FROM_NODE=false bin/cdxgen.js              -t gradle        repotests/expo-test -o bomresults/bom-expo-gradle-no-node.json
+                                                                                                  bin/cdxgen.js -t cocoapods -t gradle -t npm repotests/expo-test -o bomresults/bom-expo-full.json
+                                     COCOA_RESOLVE_FROM_NODE=false GRADLE_RESOLVE_FROM_NODE=false bin/cdxgen.js -t cocoapods -t gradle -t npm repotests/expo-test -o bomresults/bom-expo-full-no-node.json
+          pod cache clean --all || true
+          rm -rf repotests/expo-test || true
+        env:
+          CDXGEN_THINK_MODE: true
+          COCOA_PODSPEC_REPLACEMENTS: "/([\\s\\S]+)/=require File.join(File.dirname(`node --print \"require.resolve('expo/package.json')\"`), \"scripts/autolinking\")<NEWLINE>require File.join(File.dirname(`node --print \"require.resolve('react-native/package.json')\"`), \"scripts/react_native_pods\")<NEWLINE>$1"
+          COCOA_RESOLVE_FROM_NODE_EXCLUSION_DIRS: sdks,third-party-podspecs
+          GRADLE_ARGS_DEPENDENCIES: "--configuration releaseRuntimeClasspath"
+          GRADLE_SKIP_MODULES: root
+        shell: bash
+      - name: repotests expo not mac
+        if: matrix.os != 'macos-15'
+        run: |
+          cd repotests/expo-test && npm ci --legacy-peer-deps && cd "$GITHUB_WORKSPACE"
+                                                                                                  bin/cdxgen.js -t cocoapods                  repotests/expo-test -o bomresults/bom-expo-cocoapods.json
+          COCOA_MERGE_SUBSPECS=false                                                              bin/cdxgen.js -t cocoapods                  repotests/expo-test -o bomresults/bom-expo-cocoapods-subs.json
+                                     COCOA_RESOLVE_FROM_NODE=false                                bin/cdxgen.js -t cocoapods                  repotests/expo-test -o bomresults/bom-expo-cocoapods-no-node.json
+                                                                                                  bin/cdxgen.js              -t gradle        repotests/expo-test -o bomresults/bom-expo-gradle.json
+                                                                  GRADLE_RESOLVE_FROM_NODE=false  bin/cdxgen.js              -t gradle        repotests/expo-test -o bomresults/bom-expo-gradle-no-node.json
+                                                                                                  bin/cdxgen.js -t cocoapods -t gradle -t npm repotests/expo-test -o bomresults/bom-expo-full.json
+                                     COCOA_RESOLVE_FROM_NODE=false GRADLE_RESOLVE_FROM_NODE=false bin/cdxgen.js -t cocoapods -t gradle -t npm repotests/expo-test -o bomresults/bom-expo-full-no-node.json
+          (cd repotests/expo-test/android && ./gradlew --stop) || true
+          rm -rf repotests/expo-test || true
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            rm -rf ~/.gradle || true
+            npm cache clean --force || true
+          fi
+        env:
+          CDXGEN_THINK_MODE: true
+          COCOA_FULL_SCAN: false
+          COCOA_RESOLVE_FROM_NODE_EXCLUSION_DIRS: sdks,third-party-podspecs
+          GRADLE_ARGS_DEPENDENCIES: "--configuration releaseRuntimeClasspath"
+          GRADLE_SKIP_MODULES: root
+        shell: bash
+      - name: repotests cocoapods
+        if: matrix.os != 'windows-latest'
+        run: |
+          COCOA_FULL_SCAN=false                                                                                bin/cdxgen.js repotests/cocoapods-test -o bomresults/bom-cocoapods-simple.json
+                                COCOA_MERGE_SUBSPECS=false                                                     bin/cdxgen.js repotests/cocoapods-test -o bomresults/bom-cocoapods-full-subs.json
+                                                                                                               bin/cdxgen.js repotests/cocoapods-test -o bomresults/bom-cocoapods-full.json
+                                                           COCOA_INCLUDED_TARGETS=cdxgenexpotest               bin/cdxgen.js repotests/cocoapods-test -o bomresults/bom-cocoapods-target.json
+                                                           COCOA_INCLUDED_TARGETS="cdxgenexpotest copy 2/deep" bin/cdxgen.js repotests/cocoapods-test -o bomresults/bom-cocoapods-target-deep.json
+          rm -rf repotests/cocoapods-test || true
+        shell: bash
+      - name: repotests elasticsearch
+        if: runner.os != 'Windows'
+        run: |
+          bin/cdxgen.js -t gradle repotests/elasticsearch -o bomresults/bom-elasticsearch.json
+          rm -rf repotests/elasticsearch || true
+          rm -rf ~/.gradle || true
+          npm cache clean --force || true
+        shell: bash
+        env:
+          CDXGEN_THINK_MODE: true
+      - name: repotests SecObserve
+        run: |
+          bin/cdxgen.js repotests/SecObserve -o bomresults/bom-SecObserve.json --fail-on-error
+          rm -rf repotests/SecObserve || true
+        shell: bash
+      - name: repotests mill
+        run: |
+          bin/cdxgen.js -t mill repotests/mill -o bomresults/bom-mill.json
+          MILL_EXCLUDE_TEST=true bin/cdxgen.js -t mill repotests/mill -o bomresults/bom-mill-without-test.json
+          rm -rf repotests/mill || true
+          rm -rf ~/.cache/mill || true
         shell: bash
       - name: jenkins plugins
         run: |
@@ -321,48 +1272,1729 @@ jobs:
           curl -LO https://updates.jenkins.io/download/plugins/jsch/0.1.55.61.va_e9ee26616e7/jsch.hpi
           curl -LO https://updates.jenkins.io/download/plugins/momentjs/1.1.1/momentjs.hpi
           mv *.hpi jenkins
-          CDXGEN_DEBUG_MODE=debug bin/cdxgen.js -p -r -t jenkins jenkins -o bomresults/bom-jenkins.json --validate
+          CDXGEN_DEBUG_MODE=verbose bin/cdxgen.js -r -t jenkins jenkins -o bomresults/bom-jenkins.json --fail-on-error
+          rm -rf jenkins || true
         shell: bash
       - name: standalone jar files
         run: |
           mkdir -p standalone-jar-files
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/org/jacoco/org.jacoco.report/0.8.8/org.jacoco.report-0.8.8.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/org/apache/ws/xmlschema/xmlschema-core/2.2.5/xmlschema-core-2.2.5.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.16.0/jackson-core-2.16.0.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/wsdl4j/wsdl4j/1.6.3/wsdl4j-1.6.3.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/org/apache/maven/maven-core/3.9.2/maven-core-3.9.2.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/displaytag/displaytag/1.2/displaytag-1.2.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/org/apache/poi/poi/3.17/poi-3.17.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/org/jacoco/org.jacoco.agent/0.8.8/org.jacoco.agent-0.8.8.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/javax/jws/javax.jws-api/1.1/javax.jws-api-1.1.jar
-          curl --output-dir standalone-jar-files -LO https://repo1.maven.org/maven2/org/jrobin/jrobin/1.5.9/jrobin-1.5.9.jar
-          FETCH_LICENSE=true bin/cdxgen.js -p standalone-jar-files -o bomresults/bom-standalone-jar-files.json --validate
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/org/jacoco/org.jacoco.report/0.8.8/org.jacoco.report-0.8.8.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/org/apache/ws/xmlschema/xmlschema-core/2.2.5/xmlschema-core-2.2.5.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/com/fasterxml/jackson/core/jackson-core/2.16.0/jackson-core-2.16.0.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/junit/junit/4.13.2/junit-4.13.2.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/wsdl4j/wsdl4j/1.6.3/wsdl4j-1.6.3.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/org/apache/maven/maven-core/3.9.2/maven-core-3.9.2.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/org/apache/ant/ant/1.10.13/ant-1.10.13.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/ch/qos/logback/logback-classic/1.4.7/logback-classic-1.4.7.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/org/apache/velocity/velocity/1.7/velocity-1.7.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/displaytag/displaytag/1.2/displaytag-1.2.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/org/apache/poi/poi/3.17/poi-3.17.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/org/jacoco/org.jacoco.agent/0.8.8/org.jacoco.agent-0.8.8.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/javax/jws/javax.jws-api/1.1/javax.jws-api-1.1.jar
+          curl --output-dir standalone-jar-files -LO https://maven-central.storage-download.googleapis.com/maven2/org/jrobin/jrobin/1.5.9/jrobin-1.5.9.jar
+          FETCH_LICENSE=true bin/cdxgen.js standalone-jar-files -o bomresults/bom-standalone-jar-files.json
+          rm -rf standalone-jar-files || true
         shell: bash
-      - name: repotests 1.4
+      - name: standalone vsix files
         run: |
-          bin/cdxgen.js -p -r -t java repotests/shiftleft-java-example -o bomresults/1.4-bom-java.json --generate-key-and-sign --spec-version 1.4
-          SBOM_SIGN_ALGORITHM=RS512 SBOM_SIGN_PRIVATE_KEY=bomresults/private.key SBOM_SIGN_PUBLIC_KEY=bomresults/public.key bin/cdxgen.js -p -r -t github repotests/shiftleft-java-example -o bomresults/1.4-bom-github.json --spec-version 1.4
-          FETCH_LICENSE=0 bin/cdxgen.js -p -r -t js repotests/shiftleft-ts-example -o bomresults/1.4-bom-ts-1.json --validate --spec-version 1.4
-          FETCH_LICENSE=1 bin/cdxgen.js -p -r -t js repotests/shiftleft-ts-example --required-only -o bomresults/1.4-bom-ts-2.json --validate --spec-version 1.4
-          FETCH_LICENSE=false bin/cdxgen.js -p -r -t go repotests/shiftleft-go-example -o bomresults/1.4-bom-go.json --validate --spec-version 1.4
-          FETCH_LICENSE=true bin/cdxgen.js -p -r -t csharp repotests/vulnerable_net_core -o bomresults/1.4-bom-csharp2.json --validate --spec-version 1.4
-          FETCH_LICENSE=false bin/cdxgen.js -p -r repotests/Goatly.NET -o bomresults/1.4-bom-csharp3.json --validate --spec-version 1.4
-          FETCH_LICENSE=true bin/cdxgen.js -p -r -t python repotests/DjanGoat -o bomresults/1.4-bom-python.json --validate --spec-version 1.4
-          bin/cdxgen.js -p -r -t php repotests/Vulnerable-Web-Application -o bomresults/1.4-bom-php.json --validate --spec-version 1.4
+          mkdir -p standalone-vsix-files
+          curl --output-dir standalone-vsix-files -LO https://open-vsx.org/api/meta/pyrefly/win32-x64/0.61.0/file/meta.pyrefly-0.61.0@win32-x64.vsix
+          curl --output-dir standalone-vsix-files -LO https://open-vsx.org/api/meta/pyrefly/linux-x64/0.61.0/file/meta.pyrefly-0.61.0@linux-x64.vsix
+          curl --output-dir standalone-vsix-files -LO https://open-vsx.org/api/eamodio/gitlens/2026.4.1605/file/eamodio.gitlens-2026.4.1605.vsix
+          curl --output-dir standalone-vsix-files -LO https://open-vsx.org/api/Anthropic/claude-code/alpine-arm64/2.1.109/file/Anthropic.claude-code-2.1.109@alpine-arm64.vsix
+          curl --output-dir standalone-vsix-files -LO https://open-vsx.org/api/Vue/volar/3.2.6/file/Vue.volar-3.2.6.vsix
+          bin/cdxgen.js standalone-vsix-files -t vscode -o bomresults/bom-standalone-vsix-files.json -p --bom-audit
+          expected_sha256=$(sha256sum standalone-vsix-files/Anthropic.claude-code-2.1.109@alpine-arm64.vsix | cut -d ' ' -f 1)
+          actual_sha256=$(jq -r '.components[] | select(.purl == "pkg:vscode-extension/anthropic/claude-code@2.1.109?platform=alpine-arm64") | .hashes[0].content' bomresults/bom-standalone-vsix-files.json)
+          test "$expected_sha256" = "$actual_sha256"
+          rm -rf standalone-vsix-files || true
+        shell: bash
+      - name: installed IDE extension folders
+        run: |
+          bin/cdxgen.js test/data/ide-extensions/cursor-macos-home/.cursor/extensions -t ide -o bomresults/bom-cursor-extensions.json --bom-audit
+          jq -e '.components[] | select(.purl == "pkg:generic/cdxgen-ide/cursor")' bomresults/bom-cursor-extensions.json
+          jq -e '.components[] | select(.purl == "pkg:vscode-extension/anthropic/claude-code@2.1.313?platform=darwin-arm64") | .properties[] | select(.name == "cdx:vscode-extension:installedAt" and .value == "2026-10-29T09:40:00.000Z")' bomresults/bom-cursor-extensions.json
+          jq -e '.components[] | select(.purl == "pkg:vscode-extension/anthropic/claude-code@2.1.313?platform=darwin-arm64") | .components[] | select(.name == "extension.js") | .hashes[0].content' bomresults/bom-cursor-extensions.json
+          mkdir -p ide-host-scan
+          cd ide-host-scan
+          # Node.js reads the home folder from USERPROFILE on Windows and HOME elsewhere.
+          LAB_HOME="$GITHUB_WORKSPACE/test/data/ide-extensions/linux-ide-lab-home"
+          HOME="$LAB_HOME" USERPROFILE="$LAB_HOME" "$GITHUB_WORKSPACE/bin/cdxgen.js" -t ide -o "$GITHUB_WORKSPACE/bomresults/bom-ide-lab-home.json"
+          HOME="$LAB_HOME" USERPROFILE="$LAB_HOME" "$GITHUB_WORKSPACE/bin/cdxgen.js" -t agentic -o "$GITHUB_WORKSPACE/bomresults/bom-agentic-lab-home.json"
+          cd "$GITHUB_WORKSPACE"
+          rm -rf ide-host-scan
+          test "$(jq '[.components[] | select(.purl | startswith("pkg:generic/cdxgen-ide/"))] | length' bomresults/bom-ide-lab-home.json)" -eq 10
+          jq -e '.components[] | select(.purl == "pkg:vscode-extension/anthropic/claude-code@2.1.314?platform=linux-x64") | .properties[] | select(.name == "cdx:vscode-extension:ide" and (.value | contains("Cursor")))' bomresults/bom-ide-lab-home.json
+          jq -e '.components[] | select(.purl | test("^pkg:generic/cdxgen-agentic/kiro(@|$)")) | .properties[] | select(.name == "cdx:agentic:extensionCount" and .value == "5")' bomresults/bom-agentic-lab-home.json
+          # The lab home carries a V3 Kiro CLI home with a user-scope
+          # permissions.yaml, two workspace permission files, and an upgraded
+          # default agent that allows every capability.
+          jq -e '.components[] | select(.purl | test("^pkg:generic/cdxgen-agentic/kiro-cli(@|$)")) | .properties[] | select(.name == "cdx:agentic:permissionRuleCount" and .value == "2")' bomresults/bom-agentic-lab-home.json
+          jq -e '.components[] | select(.purl | test("^pkg:generic/cdxgen-agentic/kiro-cli(@|$)")) | .properties[] | select(.name == "cdx:agentic:permissionDenyRuleCount" and .value == "1")' bomresults/bom-agentic-lab-home.json
+          jq -e '.components[] | select(.purl | test("^pkg:generic/cdxgen-agentic/kiro-cli(@|$)")) | .properties[] | select(.name == "cdx:agentic:permissionPolicyPresets" and .value == "approve-for-me")' bomresults/bom-agentic-lab-home.json
+          jq -e '.components[] | select(.purl | test("^pkg:generic/cdxgen-agentic/kiro-cli(@|$)")) | .properties[] | select(.name == "cdx:agentic:workspacePermissionFileCount" and .value == "2")' bomresults/bom-agentic-lab-home.json
+          jq -e '.components[] | select(.purl | test("^pkg:generic/cdxgen-agentic/kiro-cli(@|$)")) | .properties[] | select(.name == "cdx:agentic:trustedWorkspaceCount" and .value == "1")' bomresults/bom-agentic-lab-home.json
+          jq -e '.components[] | select(.purl | test("^pkg:generic/cdxgen-agentic/kiro-cli(@|$)")) | .properties[] | select(.name == "cdx:agentic:workspaceWithAllowRuleCount" and .value == "1")' bomresults/bom-agentic-lab-home.json
+          jq -e '.components[] | select(.properties[]? | select(.name == "cdx:agentic:kind" and .value == "agent-definition")) | .properties[] | select(.name == "cdx:agentic:permissionAllowsAll" and .value == "true")' bomresults/bom-agentic-lab-home.json
+          jq -e '.components[] | select(.properties[]? | select(.name == "cdx:agentic:kind" and .value == "agent-definition")) | .properties[] | select(.name == "cdx:agentic:upgradeRevision" and .value == "2")' bomresults/bom-agentic-lab-home.json
+          jq -e 'all(.components[]?; all((.properties // [])[]?; ((.value // "") | contains("Lab fixture prompt") or contains("lab-fixture-fingerprint") or contains(".ssh") or contains("rm -r")) | not))' bomresults/bom-agentic-lab-home.json
+        shell: bash
+      - name: standalone chrome extension manifests (AI-targeted community fixtures)
+        run: |
+          mkdir -p standalone-chrome-exts/iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii/1.0.4
+          mkdir -p standalone-chrome-exts/jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj/0.1.0
+          mkdir -p standalone-chrome-exts/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk/1.0.0
+          cp test/data/chrome-extensions/chrome-youtube-summary-chatgpt-manifest.json standalone-chrome-exts/iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii/1.0.4/manifest.json
+          cp test/data/chrome-extensions/chrome-agentbrain-chatgpt-claude-manifest.json standalone-chrome-exts/jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj/0.1.0/manifest.json
+          cp test/data/chrome-extensions/chrome-copilottts-manifest.json standalone-chrome-exts/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk/1.0.0/manifest.json
+          bin/cdxgen.js standalone-chrome-exts/iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii/1.0.4 -t chrome-extension -o bomresults/bom-standalone-chrome-openai.json --bom-audit
+          bin/cdxgen.js standalone-chrome-exts/jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj/0.1.0 -t chrome-extension -o bomresults/bom-standalone-chrome-anthropic.json --bom-audit
+          bin/cdxgen.js standalone-chrome-exts/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk/1.0.0 -t chrome-extension -o bomresults/bom-standalone-chrome-copilot.json --bom-audit
+          rm -rf standalone-chrome-exts || true
+        shell: bash
+      - name: post-build lifecycle tests
+        run: |
+          python3 -m pip install blint
+          mkdir -p bintests
+          cd bintests
+          curl -LO https://github.com/owasp-dep-scan/dosai/releases/download/v0.1.1/Dosai.exe
+          curl -LO https://github.com/owasp-dep-scan/dosai/releases/download/v0.1.1/Dosai
+          curl -LO https://github.com/owasp-dep-scan/dosai/releases/download/v0.1.1/Dosai-osx-arm64
+          cd "$GITHUB_WORKSPACE"
+          bin/cdxgen.js -t dotnet --lifecycle post-build -o bomresults/bom-binary.json bintests
+          source ci/assertions.sh
+          assert_non_cdxgen_tool_identity_bom bomresults/bom-binary.json
+          mkdir -p gobintests
+          cd gobintests
+          curl -LO https://github.com/anchore/syft/releases/download/v1.0.1/syft_1.0.1_linux_arm64.tar.gz
+          tar -xvf syft_1.0.1_linux_arm64.tar.gz
+          rm syft_1.0.1_linux_arm64.tar.gz
+          curl -LO https://github.com/containerd/containerd/releases/download/v2.0.0-rc.0/containerd-static-2.0.0-rc.0-linux-amd64.tar.gz
+          tar -xvf containerd-static-2.0.0-rc.0-linux-amd64.tar.gz
+          rm containerd-static-2.0.0-rc.0-linux-amd64.tar.gz
+          cd "$GITHUB_WORKSPACE"
+          bin/cdxgen.js -t go --lifecycle post-build -o bomresults/bom-go-binary.json gobintests
+          assert_non_cdxgen_tool_identity_bom bomresults/bom-go-binary.json
+          rm -rf bintests gobintests || true
+        shell: bash
+        if: matrix.os != 'windows-latest'
+      - name: repotests cbom tls groups
+        run: |
+          mkdir -p bomresults
+          node bin/cdxgen.js -t js test/data/cbom-tls-groups -o bomresults/bom-tls-groups.json --spec-version 1.7 --include-crypto --bom-audit --bom-audit-categories cbom > bomresults/bom-tls-groups-audit.txt 2>&1 || true
+          node -e "const assert = require('node:assert'); const bom = require('./bomresults/bom-tls-groups.json'); const configs = (bom.components||[]).filter((c) => (c.properties||[]).some((p) => p.name === 'cdx:crypto:tls:configSource')); assert.strictEqual(configs.length, 8, 'expected 8 TLS group configuration protocol components, got ' + configs.length); assert.ok(configs.every((c) => c.cryptoProperties && c.cryptoProperties.assetType === 'protocol' && c.cryptoProperties.protocolProperties && c.cryptoProperties.protocolProperties.type === 'tls')); const classical = configs.filter((c) => (c.properties||[]).some((p) => p.name === 'cdx:crypto:tls:configuredHybridPq' && p.value === 'false')); assert.strictEqual(classical.length, 4, 'expected 4 configurations without hybrid groups, got ' + classical.length); const hybrid = configs.filter((c) => (c.properties||[]).some((p) => p.name === 'cdx:crypto:tls:configuredHybridPq' && p.value === 'true')); assert.strictEqual(hybrid.length, 4);"
+          grep -q "CBS-007" bomresults/bom-tls-groups-audit.txt
+          grep -q "TLS group configuration at" bomresults/bom-tls-groups-audit.txt
+          rm -f bomresults/bom-tls-groups-audit.txt
+        shell: bash
+      - name: repotests 1.7
+        run: |
+          bin/cdxgen.js -r -t java repotests/shiftleft-java-example -o bomresults/1.7-bom-java.json --generate-key-and-sign --tlp-classification AMBER --spec-version 1.7
+          SBOM_SIGN_ALGORITHM=RS512 SBOM_SIGN_PRIVATE_KEY=bomresults/private.key SBOM_SIGN_PUBLIC_KEY=bomresults/public.key bin/cdxgen.js -r -t github repotests/shiftleft-java-example -o bomresults/1.7-bom-github.json --spec-version 1.7
+          FETCH_LICENSE=0 bin/cdxgen.js -r -t js repotests/shiftleft-ts-example -o bomresults/1.7-bom-ts-1.json --fail-on-error --spec-version 1.7 --tlp-classification RED
+        shell: bash
+      - name: repotests 1.6
+        run: |
+          bin/cdxgen.js -r -t java repotests/shiftleft-java-example -o bomresults/1.6-bom-java.json --generate-key-and-sign --spec-version 1.6
+          SBOM_SIGN_ALGORITHM=RS512 SBOM_SIGN_PRIVATE_KEY=bomresults/private.key SBOM_SIGN_PUBLIC_KEY=bomresults/public.key bin/cdxgen.js -r -t github repotests/shiftleft-java-example -o bomresults/1.6-bom-github.json --spec-version 1.6
+          FETCH_LICENSE=0 bin/cdxgen.js -r -t js repotests/shiftleft-ts-example -o bomresults/1.6-bom-ts-1.json --fail-on-error --spec-version 1.6
+          FETCH_LICENSE=1 bin/cdxgen.js -r -t javascript repotests/shiftleft-ts-example --required-only -o bomresults/1.6-bom-ts-2.json --fail-on-error --spec-version 1.6
+          FETCH_LICENSE=true bin/cdxgen.js -r -t csharp repotests/vulnerable_net_core -o bomresults/1.6-bom-csharp2.json --spec-version 1.6
+          FETCH_LICENSE=false bin/cdxgen.js -r repotests/Goatly.NET -o bomresults/1.6-bom-csharp3.json --spec-version 1.6
+          FETCH_LICENSE=true bin/cdxgen.js -r -t python repotests/DjanGoat -o bomresults/1.6-bom-python.json --fail-on-error --spec-version 1.6
+          bin/cdxgen.js -r -t php repotests/Vulnerable-Web-Application -o bomresults/1.6-bom-php.json --fail-on-error --spec-version 1.6
+          rm -rf repotests/shiftleft-java-example repotests/shiftleft-ts-example repotests/vulnerable_net_core repotests/Goatly.NET repotests/DjanGoat repotests/Vulnerable-Web-Application || true
         shell: bash
       - name: list repotest bomresults
         run: |
           ls -ltr bomresults
         shell: bash
       - name: denotests
-        if: github.ref == 'refs/heads/master' && matrix.os == 'ubuntu-latest'
         run: |
-          docker build -t ghcr.io/cyclonedx/cdxgen-deno -f ci/Dockerfile-deno .
-          docker run --rm -t -e "CDXGEN_DEBUG_MODE=debug" -v $(pwd):/app ghcr.io/cyclonedx/cdxgen-deno -p -r -t java /app/repotests/shiftleft-java-example -o /app/denoresults/bom-java.json
-          docker run --rm -t -e "CDXGEN_DEBUG_MODE=debug" -v $(pwd):/app ghcr.io/cyclonedx/cdxgen-deno -p -r -t python /app/repotests/DjanGoat -o /app/denoresults/bom-python.json
-          ls -ltr denoresults
-      - uses: actions/upload-artifact@v3
+          mv .npmrc .npmrc.bak || true
+          trap 'mv .npmrc.bak .npmrc || true' EXIT
+          deno info bin/cdxgen.js
+          deno info bin/evinse.js
+          deno run --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,osRelease,homedir --allow-write --allow-net bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-deno.json --deep
+          deno run --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,osRelease,homedir --allow-write --allow-net bin/cdxgen.js -t python repotests/django-DefectDojo -o bomresults/django-DefectDojo-deno.json --deep
+        env:
+          FETCH_LICENSE: true
+        shell: bash
+      - name: buntests
+        run: |
+          rm -rf node_modules
+          bun install
+          bun --bun bin/cdxgen.js -t java repotests/java-sec-code -o bomresults/bom-java-sec-code-bun.json --deep
+          bun --bun bin/cdxgen.js -t python repotests/django-DefectDojo -o bomresults/django-DefectDojo-bun.json
+        continue-on-error: true
+        shell: bash
+      - name: cleanup repotest sources and caches
+        run: |
+          rm -rf repotests/java-sec-code repotests/django-DefectDojo || true
+          rm -rf "$RUNNER_TEMP/cdxgen-repotests" || true
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: github.ref == 'refs/heads/master' && matrix.os == 'ubuntu-24.04-arm'
         with:
           name: bomresults
           path: bomresults
+
+  # The two jobs below carve the slowest repo tests out of cli-tests so they
+  # run in parallel with it instead of extending its critical path. Measured
+  # averages per matrix leg before the split (recent successful runs):
+  #   scala tests                  ~46m (82m on windows)
+  #   microservices-demo           ~23m (windows only)
+  scala-repotests:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows ran 73-83 minutes for what linux and macos do in 15-38: the
+        # scala frontend has no windows-specific behaviour, so windows pays for
+        # nothing here (cdxgen issue #4436).
+        os: ['self-hosted-ubuntu', 'ubuntu-24.04-arm', 'macos-15']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - uses: sbt/setup-sbt@20cf087132cf939c160f0e53f87ba33634003e3e  # v1.5.16
+      - uses: coursier/setup-action@6eefb29fad2c9de9f52a5f2cef1154195c9d4609  # v3.1.1
+        with:
+          apps: scala3 scalac
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Trim CI agent
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          chmod +x contrib/free_disk_space.sh
+          ./contrib/free_disk_space.sh
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p bomresults
+        env:
+          CI: true
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'playframework/play-samples'
+          path: 'repotests/play-samples'
+          ref: '0dccba17856e89dbb5e457ab760efb14cc691395'
+      # The samples are pinned, so their sbt/coursier artifacts are identical
+      # every run. Hosted runners start empty and download the whole Play
+      # dependency graph on every leg, so they restore it from the cache. The
+      # self-hosted runner keeps its home directory between runs and deletes
+      # these caches at the end of the job to bound its disk use (#1155).
+      - name: Cache sbt and coursier artifacts
+        if: matrix.os != 'self-hosted-ubuntu'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/coursier
+            ~/.ivy2
+            ~/.sbt
+            ~/Library/Caches/Coursier
+            ~/Library/Caches/org.scala-sbt
+          key: scala-repotests-${{ runner.os }}-${{ runner.arch }}-play-samples-0dccba17
+          restore-keys: scala-repotests-${{ runner.os }}-${{ runner.arch }}-
+      - name: scala tests
+        run: |
+          python -m pip install atom-tools || true
+          which atom-tools
+          # The checkout is fresh, so there is no target/ for sbt clean to
+          # remove; clean deletes target/ while ivyConfiguration is creating
+          # its stream files there, which fails the build intermittently.
+          cd $GITHUB_WORKSPACE/repotests/play-samples/play-scala-slick-example
+          sbt stage
+          cd $GITHUB_WORKSPACE/repotests/play-samples/play-scala-rest-api-example
+          sbt stage
+          cd $GITHUB_WORKSPACE/repotests/play-samples/play-scala-grpc-example
+          sbt stage
+          cd $GITHUB_WORKSPACE
+          bin/cdxgen.js -t scala $GITHUB_WORKSPACE/repotests/play-samples/play-scala-slick-example -o bomresults/bom-simple-play-scala-slick-example.json $GITHUB_WORKSPACE/repotests/play-samples/play-scala-slick-example
+          bin/cdxgen.js -t scala $GITHUB_WORKSPACE/repotests/play-samples/play-scala-slick-example --profile research -o bomresults/bom-play-scala-slick-example.json $GITHUB_WORKSPACE/repotests/play-samples/play-scala-slick-example
+          bin/cdxgen.js -t scala $GITHUB_WORKSPACE/repotests/play-samples/play-scala-rest-api-example --profile research -o bomresults/bom-play-scala-rest-api-example.json $GITHUB_WORKSPACE/repotests/play-samples/play-scala-rest-api-example
+          bin/cdxgen.js -t scala $GITHUB_WORKSPACE/repotests/play-samples/play-scala-grpc-example --profile research -o bomresults/bom-pplay-scala-grpc-example.json $GITHUB_WORKSPACE/repotests/play-samples/play-scala-grpc-example
+          # The research profile carries the scala semantic evidence: every
+          # produced BOM must have occurrences with lines and at least one
+          # service from the framework routes, and no scala-openapi.json may
+          # be written, into the projects or beside the BOMs.
+          status=0
+          for bom in bomresults/bom-play-scala-slick-example.json bomresults/bom-play-scala-rest-api-example.json bomresults/bom-pplay-scala-grpc-example.json; do
+            echo "asserting $bom"
+            lines=$(jq '[.components[] | select(.type != "cryptographic-asset") | .evidence.occurrences[]? | select(.line != null)] | length' "$bom")
+            services=$(jq '[.services[]? | select((.properties // []) | any(.name == "cdx:scalasem:service:location"))] | length' "$bom")
+            echo "  occurrences-with-line ${lines:-missing}, services-with-source-locations ${services:-missing}"
+            [ "${lines:-0}" -gt 0 ] || status=1
+            [ "${services:-0}" -gt 0 ] || status=1
+          done
+          if find repotests/play-samples bomresults -name 'scala-openapi.json' | grep -q .; then
+            echo "scala-openapi.json was written"
+            status=1
+          fi
+          rm -rf repotests/play-samples || true
+          if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+            rm -rf ~/.cache/coursier ~/.ivy2 || true
+          fi
+          exit $status
+        shell: bash
+        env:
+          CDXGEN_DEBUG_MODE: debug
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: github.ref == 'refs/heads/master' && matrix.os == 'ubuntu-24.04-arm'
+        with:
+          name: bomresults-scala
+          path: bomresults
+
+  # Scala semantic evidence over small fixture projects: the scalasem
+  # analyzer must produce occurrences with lines, crypto assets, services and
+  # call stacks through cdxgen --evidence, without atom. The Windows leg
+  # covers the analyzer's Windows builds: sbt runs through sbt.bat, the
+  # SemanticDB targets and the caches sit under the Windows profile, and the
+  # report paths come out forward slashed all the same.
+  scala-evidence-fixture-hosted:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The matrix context is not available to a job-level `if`, so the
+        # ci:skip-windows label drops the windows leg from the matrix itself.
+        os: ${{ fromJSON(contains(github.event.pull_request.labels.*.name, 'ci:skip-windows') && '["ubuntu-24.04"]' || '["ubuntu-24.04", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - uses: sbt/setup-sbt@20cf087132cf939c160f0e53f87ba33634003e3e  # v1.5.16
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install
+        run: pnpm install:frozen
+        env:
+          CI: true
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-scala-evidence
+      - name: scala evidence fixtures
+        run: |
+          mkdir -p bomresults
+          for fixture in crypto-jvm services-jvm play-app scala2-akka cross-platform; do
+            echo "::group::$fixture"
+            bin/cdxgen.js -t scala --deep --evidence \
+              -o bomresults/$fixture.evinse.json \
+              test/data/scala-evidence-repotest/$fixture
+            echo "::endgroup::"
+          done
+          expected=test/data/scala-evidence-repotest/expected.json
+          status=0
+          for fixture in crypto-jvm services-jvm play-app scala2-akka cross-platform; do
+            bom=bomresults/$fixture.evinse.json
+            floor=$(jq -r --arg f "$fixture" '.[$f].minOccurrencesWithLine // 0' "$expected")
+            actual=$(jq '[.components[] | select(.type != "cryptographic-asset") | .evidence.occurrences[]? | select(.line != null)] | length' "$bom")
+            echo "$fixture occurrences-with-line $actual >= $floor"
+            [ "$actual" -ge "$floor" ] || status=1
+
+            floor=$(jq -r --arg f "$fixture" '.[$f].minComponentsWithOccurrences // 0' "$expected")
+            actual=$(jq '[.components[] | select(.type != "cryptographic-asset" and .evidence.occurrences != null and (.evidence.occurrences | length) > 0)] | length' "$bom")
+            echo "$fixture components-with-occurrences $actual >= $floor"
+            [ "$actual" -ge "$floor" ] || status=1
+
+            floor=$(jq -r --arg f "$fixture" '.[$f].minCryptoAssets // 0' "$expected")
+            actual=$(jq '[.components[] | select(.type == "cryptographic-asset")] | length' "$bom")
+            echo "$fixture crypto-assets $actual >= $floor"
+            [ "$actual" -ge "$floor" ] || status=1
+
+            floor=$(jq -r --arg f "$fixture" '.[$f].minServices // 0' "$expected")
+            actual=$(jq '[.services[]? | select((.properties // []) | any(.name == "cdx:scalasem:service:location"))] | length' "$bom")
+            echo "$fixture services-with-source-locations $actual >= $floor"
+            [ "$actual" -ge "$floor" ] || status=1
+
+            floor=$(jq -r --arg f "$fixture" '.[$f].minCallstackComponents // 0' "$expected")
+            actual=$(jq '[.components[] | select(.evidence.callstack.frames != null and (.evidence.callstack.frames | length) > 0)] | length' "$bom")
+            echo "$fixture components-with-callstack $actual >= $floor"
+            [ "$actual" -ge "$floor" ] || status=1
+          done
+          exit $status
+        shell: bash
+        env:
+          CDXGEN_DEBUG_MODE: debug
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: github.ref == 'refs/heads/master'
+        with:
+          name: bomresults-scala-evidence-${{ matrix.os }}
+          path: bomresults
+
+  microservices-demo-repotests:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    if: >-
+      !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') &&
+      !contains(github.event.pull_request.labels.*.name, 'ci:skip-windows')
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.27.0'
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p bomresults
+        env:
+          CI: true
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'GoogleCloudPlatform/microservices-demo'
+          ref: 'a51df6b0d8b2b53d6d7a9566dba4b17442e5b908'  # v0.8.1 as of 2026-10-29
+          path: 'repotests/microservices-demo'
+      - name: repotests microservices-demo
+        run: |
+          bin/cdxgen.js --no-recurse repotests/microservices-demo -o bomresults/bom-msd-1.json
+          bin/cdxgen.js -r repotests/microservices-demo -o bomresults/bom-msd-2.json
+          bin/cdxgen.js -r -t universal repotests/microservices-demo -o bomresults/bom-yaml.json
+          rm -rf repotests/microservices-demo || true
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: github.ref == 'refs/heads/master'
+        with:
+          name: bomresults-microservices-demo
+          path: bomresults
+
+  evinse-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        java-version: ['25']
+        os: ${{ fromJSON(contains(github.event.pull_request.labels.*.name, 'ci:skip-windows') && '["ubuntu-24.04-arm", "macos-15"]' || '["ubuntu-24.04-arm", "windows-latest", "macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK ${{ matrix.java-version }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: ${{ matrix.java-version }}
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'ShiftLeftSecurity/shiftleft-java-example'
+          ref: 'cdeeba0883c06c8b210d4986288087cd9b39cee0'  # master as of 2026-10-29
+          path: 'repotests/shiftleft-java-example'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'ShiftLeftSecurity/shiftleft-ts-example'
+          ref: 'bf1b887caef9150a628fc0431866d5234d65386e'  # master as of 2026-10-29
+          path: 'repotests/shiftleft-ts-example'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'zoom/meetingsdk-vuejs-sample'
+          ref: 'a124d77c1e654581cbfcee8c619e97f9b7d39d94'  # v2.18.0 as of 2026-10-29
+          path: 'repotests/meetingsdk-vuejs-sample'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'sveltejs/examples'
+          ref: '119e836c85f469c0317d9821f80af41c41f399ea'  # main as of 2026-10-29
+          path: 'repotests/sveltejs-examples'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'sveltejs/realworld'
+          ref: 'df796708040f5200ec572b28ab7f88ecee5794dd'  # master as of 2026-10-29
+          path: 'repotests/sveltejs-realworld'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'kriasoft/react-app'
+          ref: 'd9c9a1f4840266c1275891995fac655914018e12'  # master as of 2026-10-29
+          path: 'repotests/react-app'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'chabbasaad/Reporting-Windows-Application'
+          ref: 'a84d8c0a7ed31d2a06e65a4a77bdc14f897d831d'  # master as of 2026-10-29
+          path: 'repotests/Reporting-Windows-Application'
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p bomresults
+        env:
+          CI: true
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+      - name: repotests react-app
+        run: |
+          FETCH_LICENSE=false bin/cdxgen.js -t js repotests/react-app -o bomresults/react-app.json --fail-on-error
+          FETCH_LICENSE=false bin/cdxgen.js -t js repotests/react-app -o bomresults/react-app.spdx.json --format spdx --fail-on-error
+          node bin/evinse.js -i bomresults/react-app.json -o bomresults/react-app.evinse.json -l js --with-data-flow repotests/react-app
+        shell: bash
+      - name: repotests Reporting-Windows-Application
+        run: |
+          bin/cdxgen.js -r -t dotnet-framework repotests/Reporting-Windows-Application -o bomresults/bom-dotnet-framework-reporting.json --deep
+        shell: bash
+      - name: repotests shiftleft-java-example
+        run: |
+          bin/cdxgen.js -r -t java repotests/shiftleft-java-example -o bomresults/bom-java.json --generate-key-and-sign
+          node bin/evinse.js -i bomresults/bom-java.json -o bomresults/bom-java.evinse.json -l java --with-data-flow repotests/shiftleft-java-example
+          SBOM_SIGN_ALGORITHM=RS512 SBOM_SIGN_PRIVATE_KEY=bomresults/private.key SBOM_SIGN_PUBLIC_KEY=bomresults/public.key bin/cdxgen.js -r -t github repotests/shiftleft-java-example -o bomresults/bom-github.json
+        shell: bash
+      - name: repotests shiftleft-ts-example
+        run: |
+          FETCH_LICENSE=false bin/cdxgen.js -t javascript repotests/shiftleft-ts-example -o bomresults/bom-ts-1.json --include-formulation
+          node bin/evinse.js -i bomresults/bom-ts-1.json -o bomresults/bom-ts.evinse.json -l js --with-data-flow repotests/shiftleft-ts-example
+          FETCH_LICENSE=true bin/cdxgen.js -t js repotests/shiftleft-ts-example --required-only -o bomresults/bom-ts-2.json --fail-on-error
+          FETCH_LICENSE=1 bin/cdxgen.js -r -t javascript repotests/shiftleft-ts-example -o bomresults/bom-ts-3.json --fail-on-error
+        shell: bash
+      - name: repotests meetingsdk-vuejs-sample
+        run: |
+          FETCH_LICENSE=false bin/cdxgen.js -t js repotests/meetingsdk-vuejs-sample -o bomresults/bom-vue.json
+          node bin/evinse.js -i bomresults/bom-vue.json -o bomresults/bom-vue.evinse.json -l js --with-data-flow repotests/meetingsdk-vuejs-sample
+        shell: bash
+      - name: repotests sveltejs-examples
+        run: |
+          CDXGEN_DEBUG_MODE=verbose ASTGEN_IGNORE_DIRS="" FETCH_LICENSE=false bin/cdxgen.js -t svelte repotests/sveltejs-examples -o bomresults/bom-svelte.json
+          CDXGEN_DEBUG_MODE=verbose ASTGEN_IGNORE_DIRS="" node bin/evinse.js -i bomresults/bom-svelte.json -o bomresults/bom-svelte.evinse.json -l js --with-data-flow repotests/sveltejs-examples
+          CDXGEN_DEBUG_MODE=verbose ASTGEN_IGNORE_DIRS="" node bin/evinse.js -i bomresults/bom-svelte.json -o bomresults/bom-svelte.evinse.json -l js --with-reachables repotests/sveltejs-examples
+        shell: bash
+      - name: repotests Brotli exposure fixtures
+        run: |
+          bin/cdxgen.js test/data/brotli-exposure/vendored -o bomresults/bom-brotli-vendored.json --bom-audit --bom-audit-categories brotli-security --fail-on-error
+          bin/cdxgen.js test/data/brotli-exposure/vendored-fixed -o bomresults/bom-brotli-vendored-fixed.json --bom-audit --bom-audit-categories brotli-security --fail-on-error
+          bin/cdxgen.js test/data/brotli-exposure/vcpkg-cmake -o bomresults/bom-brotli-vcpkg-cmake.json --fail-on-error
+          bin/cdxgen.js test/data/brotli-exposure/vcpkg-only -o bomresults/bom-brotli-vcpkg-only.json --fail-on-error
+          bin/cdxgen.js test/data/brotli-exposure/meson-wrap -o bomresults/bom-brotli-meson.json --fail-on-error
+          bin/cdxgen.js -t python test/data/brotli-exposure/uv-extras -o bomresults/bom-brotli-uv.json --fail-on-error
+          jq -e 'any(.components[]; .purl == "pkg:generic/brotli@1.2.0#third_party/brotli" and .cpe == "cpe:2.3:a:google:brotli:1.2.0:*:*:*:*:*:*:*" and any((.properties // [])[]; .name == "cdx:brotli:c:blockSwitchFix" and .value == "false"))' bomresults/bom-brotli-vendored.json
+          jq -e 'any((.annotations // [])[]; .text | contains("BROTLI-RCE-002"))' bomresults/bom-brotli-vendored.json
+          jq -e 'all(.components[]; (.purl // "") | startswith("pkg:bazel/brotli") | not)' bomresults/bom-brotli-vendored.json
+          jq -e 'any(.components[]; .purl == "pkg:generic/brotli@1.2.1#third_party/brotli" and any((.properties // [])[]; .name == "cdx:brotli:c:blockSwitchFix" and .value == "true"))' bomresults/bom-brotli-vendored-fixed.json
+          jq -e 'all((.annotations // [])[]; .text | contains("BROTLI-") | not)' bomresults/bom-brotli-vendored-fixed.json
+          jq -e 'any(.components[]; .purl == "pkg:generic/brotli@1.1.0" and any((.properties // [])[]; .name == "cdx:vcpkg:versionSource" and .value == "override"))' bomresults/bom-brotli-vcpkg-cmake.json
+          jq -e 'any(.components[]; .purl == "pkg:generic/brotli@1.1.0")' bomresults/bom-brotli-vcpkg-only.json
+          jq -e 'any(.components[]; .purl == "pkg:generic/google-brotli@1.1.0")' bomresults/bom-brotli-meson.json
+          jq -e 'any(.dependencies[]; .ref == "pkg:pypi/urllib3@2.8.0" and (.dependsOn | index("pkg:pypi/brotli@1.2.0")))' bomresults/bom-brotli-uv.json
+          jq -e 'any(.components[]; .name == "brotlicffi" and .scope == "optional")' bomresults/bom-brotli-uv.json
+          jq -e 'any(.components[]; .name == "brotli" and .scope != "optional")' bomresults/bom-brotli-uv.json
+        shell: bash
+      - name: repotests svelte analyzer fixtures
+        run: |
+          bin/cdxgen.js -t svelte test/data/svelte-repotest -o bomresults/bom-svelte-kit-fixture.json --deep --evidence --fail-on-error
+          bin/cdxgen.js -t svelte test/data/svelte-legacy-repotest -o bomresults/bom-svelte-legacy-fixture.json --deep --evidence --fail-on-error
+          bin/cdxgen.js -t svelte test/data/svelte-precision -o bomresults/bom-svelte-precision-fixture.json --deep --evidence --fail-on-error
+          FETCH_LICENSE=false bin/cdxgen.js -t svelte repotests/sveltejs-realworld -o bomresults/bom-svelte-realworld.json --fail-on-error
+          jq -e 'any(.components[]; .group == "@sveltejs" and .name == "kit" and .scope == "required")' bomresults/bom-svelte-kit-fixture.json
+          jq -e 'any(.components[]; .group == "@sveltejs" and .name == "adapter-node" and .scope == "required")' bomresults/bom-svelte-kit-fixture.json
+          jq -e 'any(.components[]; .name == "svelte" and .scope == "required")' bomresults/bom-svelte-kit-fixture.json
+          jq -e 'any(.components[]; .name == "chart.js" and .scope == "required")' bomresults/bom-svelte-kit-fixture.json
+          jq -e 'any(.components[]; .name == "dayjs" and .scope == "required")' bomresults/bom-svelte-kit-fixture.json
+          jq -e 'any(.components[]; .name == "bulma" and .scope == "required")' bomresults/bom-svelte-kit-fixture.json
+          jq -e 'any(.components[]; .name == "sass" and .scope == "required")' bomresults/bom-svelte-kit-fixture.json
+          jq -e 'any(.components[]; .name == "left-pad" and .scope == "optional")' bomresults/bom-svelte-kit-fixture.json
+          jq -e 'any(.components[]; .name == "svelte" and .scope == "required")' bomresults/bom-svelte-legacy-fixture.json
+          jq -e 'any(.components[]; .name == "date-fns" and .scope == "required")' bomresults/bom-svelte-legacy-fixture.json
+          jq -e 'any(.components[]; .name == "left-pad" and .scope == "optional")' bomresults/bom-svelte-legacy-fixture.json
+          jq -e 'any(.components[]; .name == "svelte" and .scope == "required")' bomresults/bom-svelte-precision-fixture.json
+          jq -e 'any(.components[]; .name == "dayjs" and .scope == "required")' bomresults/bom-svelte-precision-fixture.json
+          jq -e 'any(.components[]; .name == "left-pad" and .scope == "optional")' bomresults/bom-svelte-precision-fixture.json
+          jq -e 'any(.components[]; .name == "svelte" and .scope == "required")' bomresults/bom-svelte-realworld.json
+          jq -e 'any(.components[]; .group == "@sveltejs" and .name == "kit" and .scope == "required")' bomresults/bom-svelte-realworld.json
+          jq -e 'any(.components[]; .group == "@sveltejs" and .name == "adapter-vercel" and .scope == "required")' bomresults/bom-svelte-realworld.json
+        shell: bash
+      - name: Install php for the evinse PHP frontend
+        if: runner.os == 'macOS'
+        run: brew install php
+        shell: bash
+      - name: repotests evinse language coverage (python, php, c)
+        run: |
+          set -e
+          # In-repo fixtures exercising the atom frontends that previously had
+          # no evinse CI coverage. PHP is the one that would regress silently:
+          # it needs the PHP_PARSER_BIN and PHP_ASTGEN_BIN values cdxgen
+          # forwards to reach the frontend, so a resolution that stops working
+          # shows up here as zero slices.
+          #
+          # Ruby is deliberately absent: atom's Ruby frontend requires Ruby
+          # 4.0.x and this runner ships 3.x, so it emits zero slices and any
+          # assertion here would be ceremonial. Ruby coverage belongs in the
+          # ruby4 container image job.
+          #
+          # atom caches ASTs in a .chen directory inside the source tree and a
+          # stale cache from an interrupted run makes the next run fail; start
+          # from a clean tree so a CI failure means a real failure.
+          find test/data/evinse-python-repotest test/data/evinse-php-repotest test/data/evinse-cpp-repotest -name .chen -type d -exec rm -rf {} + 2>/dev/null || true
+
+          # evinse warns and exits 0 when atom produces nothing, so each
+          # language asserts a minimum usages-slice count instead of just a
+          # zero exit. Only slices that name a method or file count: an atom
+          # built from body-less ASTs writes placeholder slices named
+          # "<empty>", which must not pass for real ones.
+          assert_slices() {
+            node -e '
+              const { existsSync, readFileSync } = require("node:fs");
+              const [label, file, minimum] = process.argv.slice(1);
+              if (!existsSync(file)) {
+                console.error(`${label}: no usages slices file was written; atom did not run.`);
+                process.exit(1);
+              }
+              const count = (JSON.parse(readFileSync(file, "utf8")).objectSlices || []).filter(
+                (slice) => slice.fullName && slice.fullName !== "<empty>",
+              ).length;
+              if (count < Number(minimum)) {
+                console.error(`${label}: ${count} object slice(s), expected at least ${minimum}.`);
+                process.exit(1);
+              }
+              console.log(`${label}: ${count} object slice(s).`);
+            ' "$1" "$2" "$3"
+          }
+
+          bin/cdxgen.js -t php test/data/evinse-php-repotest -o bomresults/bom-php-evinse.json --fail-on-error
+          node bin/evinse.js -i bomresults/bom-php-evinse.json -o bomresults/bom-php.evinse.json -l php --with-reachables --usages-slices-file bomresults/php-usages.slices.json test/data/evinse-php-repotest
+          assert_slices php bomresults/php-usages.slices.json 3
+
+          bin/cdxgen.js -t c test/data/evinse-cpp-repotest -o bomresults/bom-c-evinse.json --fail-on-error
+          node bin/evinse.js -i bomresults/bom-c-evinse.json -o bomresults/bom-c.evinse.json -l c --with-reachables --usages-slices-file bomresults/c-usages.slices.json test/data/evinse-cpp-repotest
+          assert_slices c bomresults/c-usages.slices.json 4
+
+          bin/cdxgen.js -t python test/data/evinse-python-repotest -o bomresults/bom-python-evinse.json --fail-on-error
+          node bin/evinse.js -i bomresults/bom-python-evinse.json -o bomresults/bom-python.evinse.json -l python --with-reachables --usages-slices-file bomresults/python-usages.slices.json test/data/evinse-python-repotest
+          assert_slices python bomresults/python-usages.slices.json 6
+
+          # Occurrences from the callsites slice for a language other than
+          # JavaScript. The fixture imports requests; the deep scan attaches
+          # the module names the pypi attribution matches against, and an
+          # occurrence the callsites slice seeds carries the use site's
+          # column as `offset`, which the usages attribution never writes.
+          # A Windows venv keeps its interpreter under Scripts\ as python.exe,
+          # and cdxgen spawns PYTHON_CMD as a native Windows path.
+          python3 -m venv bomresults/python-venv
+          venv_python="$PWD/bomresults/python-venv/bin/python"
+          if [ -d bomresults/python-venv/Scripts ]; then
+            venv_python="$(cygpath -w "$PWD/bomresults/python-venv/Scripts/python.exe")"
+          fi
+          "$venv_python" -m pip install --quiet requests
+          PYTHON_CMD="$venv_python" bin/cdxgen.js -t python --deep test/data/evinse-python-repotest -o bomresults/bom-python-callsites.json --fail-on-error
+          node bin/evinse.js -i bomresults/bom-python-callsites.json -o bomresults/bom-python-callsites.evinse.json -l python --callsites-slices-file bomresults/python-callsites.slices.json test/data/evinse-python-repotest
+          node -e '
+            const { readFileSync } = require("node:fs");
+            const slice = JSON.parse(readFileSync("bomresults/python-callsites.slices.json", "utf8"));
+            const records = (slice.callsites || []).filter((r) => r.module === "requests");
+            if (!records.length) {
+              console.error("python: the callsites slice holds no requests record; atom produced nothing.");
+              process.exit(1);
+            }
+            const bom = JSON.parse(readFileSync("bomresults/bom-python-callsites.evinse.json", "utf8"));
+            const requests = (bom.components || []).find((c) => c.name === "requests");
+            const offsetOccurrences = (requests?.evidence?.occurrences || []).filter((o) => o.offset !== undefined);
+            if (!offsetOccurrences.length) {
+              console.error("python: no requests occurrence carries an offset, so none came from the callsites slice.");
+              process.exit(1);
+            }
+            console.log(`python: ${records.length} requests callsites record(s), ${offsetOccurrences.length} use-site occurrence(s) with an offset.`);
+          '
+        shell: bash
+
+  go-dataflow-fixture-hosted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.27.0'
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p bomresults
+      - name: repotests go data-flow and crypto-flow fixture
+        run: |
+          mkdir -p "$GOCACHE" "$GOMODCACHE"
+          cd test/data/go-dataflow-repotest
+          go mod download all
+          go mod tidy
+          go list -deps ./... >/dev/null
+          cd "$GITHUB_WORKSPACE"
+
+          GOLEM_CMD="$(node --input-type=module <<'EOF'
+          import { resolvePluginBinary } from "./lib/inventory/plugins.js";
+
+          const cmd = resolvePluginBinary("golem");
+          if (cmd) {
+            console.log(cmd);
+          }
+          EOF
+          )"
+          if [ -z "$GOLEM_CMD" ]; then
+            echo "Unable to resolve the bundled golem plugin binary" >&2
+            exit 1
+          fi
+          node --input-type=module - "$GOLEM_CMD" <<'EOF'
+          import { spawnSync } from "node:child_process";
+
+          const cmd = process.argv[2];
+          const result = spawnSync(cmd, ["analyze", "--help"], {
+            encoding: "utf-8",
+          });
+          const output = `${result.stdout || ""}${result.stderr || ""}`;
+          if (!output.includes("-dataflow")) {
+            throw new Error(
+              "The bundled golem plugin does not expose data-flow flags",
+            );
+          }
+          EOF
+
+          bin/cdxgen.js -t go test/data/go-dataflow-repotest -o bomresults/bom-go-dataflow-fixture.json --fail-on-error
+          GOLEM_CMD="$GOLEM_CMD" node bin/evinse.js -i bomresults/bom-go-dataflow-fixture.json -o bomresults/bom-go-dataflow-fixture.evinse.json -l go --deep test/data/go-dataflow-repotest
+          node --input-type=module <<'EOF'
+          import { readFileSync } from "node:fs";
+
+          import { validateBom } from "./lib/validator/bomValidator.js";
+
+          const bom = JSON.parse(
+            readFileSync("bomresults/bom-go-dataflow-fixture.evinse.json", "utf-8"),
+          );
+          const components = bom.components || [];
+          const allComponents = [bom.metadata?.component, ...components].filter(
+            Boolean,
+          );
+          const propertyValues = (component, name) =>
+            (component.properties || [])
+              .filter((property) => property.name === name)
+              .map((property) => property.value);
+          const hasProperty = (component, name, predicate = Boolean) =>
+            propertyValues(component, name).some((value) => predicate(value));
+          const numericProperty = (component, name) =>
+            Math.max(0, ...propertyValues(component, name).map((value) => Number(value) || 0));
+          const metadata = bom.metadata?.component;
+          const app = allComponents.find(
+            (component) =>
+              component.purl === "pkg:golang/github.com/cdxgen/go-dataflow-repotest",
+          );
+          const xCrypto = components.find((component) =>
+            component.purl?.startsWith("pkg:golang/golang.org/x/crypto@"),
+          );
+          const cryptoAssets = components.filter(
+            (component) => component.type === "cryptographic-asset",
+          );
+          const aes = cryptoAssets.find(
+            (component) => component.name === "AES",
+          );
+          const sha256 = cryptoAssets.find(
+            (component) => component.name === "SHA-256",
+          );
+          // Golem evidence lands in metadata, components and dependencies;
+          // formulation holds toolchain and git metadata of the checkout.
+          const serialized = JSON.stringify({
+            components: bom.components,
+            dependencies: bom.dependencies,
+            metadata: bom.metadata,
+          });
+
+          if (!validateBom(bom)) {
+            throw new Error("Go data-flow Evinse BOM is not schema-valid");
+          }
+          const hasDataFlowCoverage =
+            numericProperty(metadata, "cdx:golem:dataFlowSliceCount") > 0 ||
+            numericProperty(metadata, "cdx:golem:dataFlowNodeCount") > 0 ||
+            numericProperty(metadata, "cdx:golem:dataFlowSummaryCount") > 0;
+          if (!hasDataFlowCoverage) {
+            throw new Error("Expected positive golem data-flow coverage counters");
+          }
+          if (numericProperty(metadata, "cdx:golem:cryptoAssetCount") < 1) {
+            throw new Error("Expected positive metadata property cdx:golem:cryptoAssetCount");
+          }
+          if (!app) {
+            throw new Error("Expected main Go module component evidence");
+          }
+          const hasCryptoFlowSignal =
+            hasProperty(app, "cdx:golem:cryptoDataFlow", (value) => value === "true") ||
+            hasProperty(app, "cdx:golem:dataFlowCategories", (value) => value.includes("crypto")) ||
+            numericProperty(metadata, "cdx:golem:cryptoOperationCount") > 0;
+          if (!hasCryptoFlowSignal) {
+            throw new Error("Expected crypto-flow evidence signal in golem metadata or component properties");
+          }
+          if ((app.evidence?.callstack?.frames || []).length < 1) {
+            throw new Error("Expected call-stack frames for Go data-flow evidence");
+          }
+          if ((app.evidence?.occurrences || []).length < 1) {
+            throw new Error("Expected occurrence evidence for Go data-flow evidence");
+          }
+          if (!xCrypto || (xCrypto.evidence?.occurrences || []).length < 1) {
+            throw new Error("Expected golang.org/x/crypto occurrence evidence");
+          }
+          if ((xCrypto.evidence?.callstack?.frames || []).length < 1) {
+            throw new Error("Expected golang.org/x/crypto call-stack evidence");
+          }
+          if (!aes || aes.cryptoProperties?.assetType !== "algorithm" || !aes.cryptoProperties?.oid) {
+            throw new Error("Expected AES cryptographic asset with an OID");
+          }
+          if (!sha256 || sha256.cryptoProperties?.assetType !== "algorithm" || !sha256.cryptoProperties?.oid) {
+            throw new Error("Expected SHA-256 cryptographic asset with an OID");
+          }
+          if (!cryptoAssets.every((component) => !component.purl)) {
+            throw new Error("Cryptographic assets must not have purls");
+          }
+          if (/APP_KEY|payload/.test(serialized)) {
+            throw new Error("Go crypto-flow evidence leaked fixture secret-bearing values");
+          }
+          console.log(
+            JSON.stringify({
+              cryptoAssets: cryptoAssets.length,
+              appOccurrences: app.evidence.occurrences.length,
+              appCallstackFrames: app.evidence.callstack.frames.length,
+              xCryptoOccurrences: xCrypto.evidence.occurrences.length,
+            }),
+          );
+          EOF
+        shell: bash
+        env:
+          GOCACHE: ${{ runner.temp }}/go-build-cache
+          GOFLAGS: ""
+          GOMODCACHE: ${{ runner.temp }}/go-mod-cache
+          GOPROXY: https://proxy.golang.org,direct
+          GOTOOLCHAIN: auto
+          GOWORK: off
+      - name: repotests go memory-safety fixture
+        run: |
+          GOLEM_CMD="$(node --input-type=module <<'EOF'
+          import { resolvePluginBinary } from "./lib/inventory/plugins.js";
+
+          const cmd = resolvePluginBinary("golem");
+          if (cmd) {
+            console.log(cmd);
+          }
+          EOF
+          )"
+          if [ -z "$GOLEM_CMD" ]; then
+            echo "Unable to resolve the bundled golem plugin binary" >&2
+            exit 1
+          fi
+          # Read the whole help text first: grep -q stops at the first match,
+          # and under pipefail the SIGPIPE golem then receives would read as
+          # a golem without the flag.
+          GOLEM_ANALYZE_HELP="$("$GOLEM_CMD" analyze --help 2>&1 || true)"
+          if ! grep -Eq -- '(^|[[:space:]])--?memory-safety([[:space:]]|$)' <<<"$GOLEM_ANALYZE_HELP"; then
+            echo "::notice::The bundled golem plugin does not document --memory-safety, so the Go memory-safety fixture was skipped"
+            exit 0
+          fi
+
+          FIXTURE_DIR="$RUNNER_TEMP/go-memsafe-fixture"
+          mkdir -p "$FIXTURE_DIR"
+          printf 'module example.com/memsafe\n\ngo 1.22\n' > "$FIXTURE_DIR/go.mod"
+          cat > "$FIXTURE_DIR/main.go" <<'GOEOF'
+          package main
+
+          import "unsafe"
+
+          // stored holds a uintptr that came from an unsafe.Pointer.
+          var stored uintptr
+
+          func store(p *byte) {
+          	stored = uintptr(unsafe.Pointer(p))
+          }
+
+          // A uintptr that sat in memory converted back is the defect the rule reports.
+          func load() {
+          	_ = *(*byte)(unsafe.Pointer(stored))
+          }
+
+          func main() {
+          	var b byte
+          	store(&b)
+          	load()
+          }
+          GOEOF
+
+          bin/cdxgen.js -t go "$FIXTURE_DIR" -o bomresults/bom-go-memsafe-fixture.json --fail-on-error
+          GOLEM_CMD="$GOLEM_CMD" node bin/evinse.js -i bomresults/bom-go-memsafe-fixture.json -o bomresults/bom-go-memsafe-fixture.evinse.json -l go --golem-memory-safety --memory-safety-sarif "$GITHUB_WORKSPACE/bomresults/go-memsafe-fixture.sarif.json" "$FIXTURE_DIR"
+          node --input-type=module <<'EOF'
+          import { readFileSync } from "node:fs";
+
+          const bom = JSON.parse(
+            readFileSync("bomresults/bom-go-memsafe-fixture.evinse.json", "utf-8"),
+          );
+          const ruleIds = [bom.metadata?.component, ...(bom.components || [])]
+            .filter(Boolean)
+            .flatMap((component) => component.properties || [])
+            .filter((property) => property.name === "cdx:golem:memorySafety:ruleIds")
+            .flatMap((property) => property.value.split(","));
+          if (!ruleIds.includes("GOLEM-MS-PTR-001")) {
+            throw new Error(
+              `Expected GOLEM-MS-PTR-001 in cdx:golem:memorySafety:ruleIds, found: ${ruleIds.join(",")}`,
+            );
+          }
+          const sarif = JSON.parse(
+            readFileSync("bomresults/go-memsafe-fixture.sarif.json", "utf-8"),
+          );
+          const sarifRuleIds = (sarif.runs || []).flatMap((run) =>
+            (run.results || []).map((result) => result.ruleId),
+          );
+          if (sarif.version !== "2.1.0" || !sarifRuleIds.includes("GOLEM-MS-PTR-001")) {
+            throw new Error(
+              `Expected GOLEM-MS-PTR-001 in the SARIF results, found: ${sarifRuleIds.join(",")}`,
+            );
+          }
+          console.log(JSON.stringify({ ruleIds, sarifResults: sarifRuleIds.length }));
+          EOF
+        shell: bash
+        env:
+          GOFLAGS: ""
+          GOTOOLCHAIN: auto
+          GOWORK: off
+
+  rust-dataflow-fixture-hosted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install nightly --component rustc-dev --component rust-src
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p bomresults
+      - name: repotests rust data-flow and crypto-flow fixture
+        run: |
+          if [ -d "test/data/rust-dataflow-repotest" ]; then
+            cd test/data/rust-dataflow-repotest
+            cargo fetch || true
+            cd "$GITHUB_WORKSPACE"
+          fi
+
+          RUSI_CMD="$(node --input-type=module <<'EOF'
+          import { resolvePluginBinary } from "./lib/inventory/plugins.js";
+
+          const cmd = resolvePluginBinary("rusi");
+          if (cmd) {
+            console.log(cmd);
+          }
+          EOF
+          )"
+          if [ -z "$RUSI_CMD" ]; then
+            echo "Unable to resolve the bundled rusi plugin binary" >&2
+            exit 1
+          fi
+          node --input-type=module - "$RUSI_CMD" <<'EOF'
+          import { spawnSync } from "node:child_process";
+
+          const cmd = process.argv[2];
+          const result = spawnSync(cmd, ["--help"], {
+            encoding: "utf-8",
+          });
+          const output = `${result.stdout || ""}${result.stderr || ""}`;
+          if (!output.includes("analyze") && !output.includes("cryptos")) {
+            throw new Error(
+              "The bundled rusi plugin does not expose expected commands",
+            );
+          }
+          EOF
+
+          # Force crypto and research profile to trigger rusi cryptos mode and deep evidence
+          bin/cdxgen.js -t rust test/data/rust-dataflow-repotest -o bomresults/bom-rust-dataflow-fixture.json --include-crypto --profile research --fail-on-error
+          RUSI_CMD="$RUSI_CMD" node bin/evinse.js -i bomresults/bom-rust-dataflow-fixture.json -o bomresults/bom-rust-dataflow-fixture.evinse.json -l rust --deep --rusi-backend compiler --rusi-toolchain nightly --with-data-flow test/data/rust-dataflow-repotest
+
+          node --input-type=module <<'EOF'
+          import { readFileSync } from "node:fs";
+
+          import { validateBom } from "./lib/validator/bomValidator.js";
+
+          const bom = JSON.parse(
+            readFileSync("bomresults/bom-rust-dataflow-fixture.evinse.json", "utf-8"),
+          );
+          const components = bom.components || [];
+          const propertyValues = (component, name) =>
+            (component.properties || [])
+              .filter((property) => property.name === name)
+              .map((property) => property.value);
+          const hasProperty = (component, name, predicate = Boolean) =>
+            propertyValues(component, name).some((value) => predicate(value));
+          const numericProperty = (component, name) =>
+            Math.max(0, ...propertyValues(component, name).map((value) => Number(value) || 0));
+          const metadata = bom.metadata?.component;
+
+          const cryptoAssets = components.filter(
+            (component) => component.type === "cryptographic-asset",
+          );
+
+          if (!validateBom(bom)) {
+            throw new Error("Rust data-flow Evinse BOM is not schema-valid");
+          }
+
+          // 1. Verify rich rusi metadata counters and modes
+          if (!hasProperty(metadata, "cdx:rusi:toolVersion")) {
+            throw new Error("Missing cdx:rusi:toolVersion in metadata");
+          }
+          if (!hasProperty(metadata, "cdx:rusi:callGraphMode")) {
+            throw new Error("Missing cdx:rusi:callGraphMode in metadata");
+          }
+          if (numericProperty(metadata, "cdx:rusi:packageCount") < 1) {
+            throw new Error("Expected cdx:rusi:packageCount > 0");
+          }
+          if (numericProperty(metadata, "cdx:rusi:cryptoLibraryCount") < 1) {
+            throw new Error("Expected cdx:rusi:cryptoLibraryCount > 0 (sha2 should be detected)");
+          }
+          if (numericProperty(metadata, "cdx:rusi:callGraphNodeCount") < 1) {
+            throw new Error("Expected cdx:rusi:callGraphNodeCount > 0");
+          }
+
+          // 2. Verify component-level rusi evidence (imports, usages, callstacks)
+          const appComponent = components.find(c => c.name === "rust-dataflow-repotest" || c.purl?.includes("rust-dataflow-repotest"));
+          if (!appComponent) {
+             throw new Error("Missing rust-dataflow-repotest component");
+          }
+          if (!hasProperty(appComponent, "cdx:rusi:importPath", v => v.includes("sha2"))) {
+            throw new Error("Expected cdx:rusi:importPath for sha2 on app component");
+          }
+          if (!hasProperty(appComponent, "cdx:rusi:usageKind")) {
+            throw new Error("Expected cdx:rusi:usageKind on app component");
+          }
+          if ((appComponent.evidence?.occurrences || []).length < 1) {
+            throw new Error("Expected occurrence evidence for rust-dataflow-repotest");
+          }
+          if ((appComponent.evidence?.callstack?.frames || []).length < 1) {
+            throw new Error("Expected callstack evidence for rust-dataflow-repotest");
+          }
+
+          // 3. Verify crypto assets (if generated by cryptos mode)
+          if (cryptoAssets.length > 0) {
+            if (!cryptoAssets.every((component) => !component.purl)) {
+              throw new Error("Cryptographic assets must not have purls");
+            }
+            const hasCryptoProperties = cryptoAssets.some(c => 
+              hasProperty(c, "cdx:rusi:crypto:sourceLocation") ||
+              hasProperty(c, "cdx:rusi:crypto:provider") ||
+              hasProperty(c, "cdx:rusi:crypto:operation") ||
+              hasProperty(c, "cdx:rusi:crypto:symbol")
+            );
+            if (!hasCryptoProperties) {
+               throw new Error("Expected rusi crypto properties on cryptographic assets");
+            }
+          }
+
+          console.log(
+            JSON.stringify({
+              cryptoAssets: cryptoAssets.length,
+              rusiPackages: numericProperty(metadata, "cdx:rusi:packageCount"),
+              rusiCryptoLibraries: numericProperty(metadata, "cdx:rusi:cryptoLibraryCount"),
+              callGraphNodes: numericProperty(metadata, "cdx:rusi:callGraphNodeCount"),
+              callstackFrames: appComponent.evidence?.callstack?.frames?.length || 0
+            }),
+          );
+          EOF
+        shell: bash
+      - name: repotests rust dependency analysis with the package cache
+        run: |
+          RUSI_CMD="$(node --input-type=module <<'EOF'
+          import { resolvePluginBinary } from "./lib/inventory/plugins.js";
+
+          const cmd = resolvePluginBinary("rusi");
+          if (cmd) {
+            console.log(cmd);
+          }
+          EOF
+          )"
+          if [ -z "$RUSI_CMD" ]; then
+            echo "Unable to resolve the bundled rusi plugin binary" >&2
+            exit 1
+          fi
+          cd test/data/rust-dataflow-repotest
+          cargo fetch || true
+          cd "$GITHUB_WORKSPACE"
+
+          # Two evinse runs with --rusi-deps: the first fills the dependency
+          # package cache, the second reads it. The run must produce
+          # dependency call edges, and the second run prints its time next
+          # to the first's; CI timing is too noisy to assert on.
+          node --input-type=module - "$RUSI_CMD" <<'EOF'
+          import { spawnSync } from "node:child_process";
+          import { readFileSync } from "node:fs";
+
+          const rusi = process.argv[2];
+          const probe = spawnSync(rusi, ["analyze", "--help"], { encoding: "utf-8" });
+          const help = `${probe.stdout || ""}${probe.stderr || ""}`;
+          if (!/--deps\b/.test(help)) {
+            throw new Error(
+              "The bundled rusi does not document --deps; update the plugins-bin dependency",
+            );
+          }
+
+          const times = [];
+          let secondBom = null;
+          for (const run of ["first", "second"]) {
+            const started = Date.now();
+            const result = spawnSync(
+              "node",
+              [
+                "bin/evinse.js",
+                "-i",
+                "bomresults/bom-rust-dataflow-fixture.json",
+                "-o",
+                `bomresults/bom-rust-deps-${run}.evinse.json`,
+                "-l",
+                "rust",
+                "--with-data-flow",
+                "--rusi-deps",
+                "test/data/rust-dataflow-repotest",
+              ],
+              { encoding: "utf-8", env: { ...process.env, RUSI_CMD: rusi } },
+            );
+            if (result.status !== 0) {
+              throw new Error(`evinse ${run} run failed: ${result.stderr}`);
+            }
+            times.push(`${run}: ${((Date.now() - started) / 1000).toFixed(1)}s`);
+            if (run === "second") {
+              secondBom = JSON.parse(
+                readFileSync(
+                  "bomresults/bom-rust-deps-second.evinse.json",
+                  "utf-8",
+                ),
+              );
+            }
+          }
+          console.log(`rusi --deps run times: ${times.join(", ")}`);
+
+          // Dependency call edges, as the evinse BOM carries them: the
+          // callstack frames of a component other than the analyzed
+          // project. The app depends on sha2, so frames on the sha2
+          // component mean calls into the dependency resolved.
+          const components = secondBom.components || [];
+          const dependencyFrames = components
+            .filter(
+              (component) =>
+                component.name !== "rust-dataflow-repotest" &&
+                !String(component.purl || "").includes(
+                  "rust-dataflow-repotest",
+                ),
+            )
+            .reduce(
+              (total, component) =>
+                total +
+                ((component.evidence?.callstack?.frames || []).length > 0
+                  ? 1
+                  : 0),
+              0,
+            );
+          if (dependencyFrames === 0) {
+            throw new Error(
+              "No dependency callstack evidence in the --rusi-deps BOM; dependency analysis did not resolve into the call graph",
+            );
+          }
+          console.log(
+            `components with dependency callstack frames: ${dependencyFrames} of ${components.length}`,
+          );
+          EOF
+        shell: bash
+
+  gradle-fixture-hosted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p bomresults
+          rm -rf $CDXGEN_TEMP_DIR && mkdir -p $CDXGEN_TEMP_DIR
+        env:
+          CI: true
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+      - name: repotests gradle fixture
+        env:
+          GRADLE_ARGS: "--refresh-dependencies"
+        run: |
+          bin/cdxgen.js -t gradle test/data/gradle-repotest -o bomresults/bom-gradle-repotest.json --fail-on-error
+          jq -e 'any(.components[]; .group == "org.slf4j" and .name == "slf4j-api" and .version == "2.0.7")' bomresults/bom-gradle-repotest.json
+          jq -e 'any(.metadata.tools.components[]?; .group == "org.gradle" and .name == "gradle" and .version == "9.6.0" and any((.externalReferences // [])[]; .type == "distribution" and .url == "https://services.gradle.org/distributions/gradle-9.6.0-bin.zip") and any((.hashes // [])[]; .alg == "SHA-256" and .content == "bbaeb2fef8710818cf0e261201dab964c572f92b942812df0c3620d62a529a01"))' bomresults/bom-gradle-repotest.json
+          bin/cdxgen.js -t gradle test/data/gradle-repotest -o bomresults/bom-gradle-repotest-resolve-dist.json --feature-flags resolve-gradle-distribution --fail-on-error
+          # The CI routes Maven Central through Google's mirror, and the distribution names the repository Gradle used.
+          jq -e 'any(.components[]; .group == "org.slf4j" and .name == "slf4j-api" and .version == "2.0.7" and any((.externalReferences // [])[]; .type == "distribution" and (.url == "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.7/slf4j-api-2.0.7.jar" or .url == "https://maven-central.storage-download.googleapis.com/maven2/org/slf4j/slf4j-api/2.0.7/slf4j-api-2.0.7.jar")))' bomresults/bom-gradle-repotest-resolve-dist.json
+          jq -e 'any(.components[]; .group == "com.google.android.gms" and .name == "play-services-basement" and any((.externalReferences // [])[]; .type == "distribution" and (.url | contains("dl.google.com"))))' bomresults/bom-gradle-repotest-resolve-dist.json
+        shell: bash
+      - name: repotests gradle module named after the root project
+        run: |
+          # The main module shares the root project's purl (issue #4695); its
+          # own libraries must stay required instead of arriving as optional
+          # through the integration-test module's test classpath.
+          bin/cdxgen.js -t gradle test/repotests/gradle-root-named-module -o bomresults/bom-gradle-root-named.json --fail-on-error
+          for name in slf4j-api commons-lang3 okio; do
+            jq -e --arg name "$name" 'any(.components[]; .name == $name and .scope != "optional")' bomresults/bom-gradle-root-named.json
+          done
+          jq -e 'any(.dependencies[]; .ref == "pkg:maven/com.example/example-service@1.0.0?type=jar" and (.dependsOn | index("pkg:maven/org.slf4j/slf4j-api@2.0.7?type=jar")))' bomresults/bom-gradle-root-named.json
+        shell: bash
+      - name: repotests gradle edge-case layouts
+        run: |
+          # A root and an included build without a group, a plugin build, a
+          # project path with a space, two subprojects with the same
+          # coordinates, a quiet log level in gradle.properties, a version
+          # chosen by the consumer's conflict resolution, a platform, and
+          # compile-only and custom-configuration dependencies.
+          bin/cdxgen.js -t gradle test/repotests/gradle-edge-cases -o bomresults/bom-gradle-edge-cases.json --fail-on-error
+          jq -e '.metadata.component.components | map(."bom-ref") | (index("application:tools:latest") and index("pkg:maven/com.other/my lib@7?type=jar"))' bomresults/bom-gradle-edge-cases.json
+          jq -e 'any(.dependencies[]; .ref == "application:tools:latest" and .dependsOn == ["pkg:maven/com.google.code.gson/gson@2.11.0?type=jar"])' bomresults/bom-gradle-edge-cases.json
+          jq -e 'any(.dependencies[]; .ref == "pkg:maven/com.other/my lib@7?type=jar" and (.dependsOn | index("pkg:maven/org.slf4j/slf4j-api@2.0.7?type=jar")) and (.dependsOn | index("pkg:maven/org.slf4j/slf4j-api@2.0.17?type=jar") | not))' bomresults/bom-gradle-edge-cases.json
+          jq -e 'any(.components[]; .name == "okio" and .scope == "excluded")' bomresults/bom-gradle-edge-cases.json
+          jq -e '.metadata.component.components | map(."bom-ref") | (index("pkg:maven/com.example/util@1.0?type=jar") and index("pkg:maven/com.example/util@1.0?type=jar#shared/util"))' bomresults/bom-gradle-edge-cases.json
+          jq -e 'any(.components[]; .purl == "pkg:maven/com.fasterxml.jackson/jackson-bom@2.21.1?type=pom" and .scope == "excluded")' bomresults/bom-gradle-edge-cases.json
+          jq -e 'any(.components[]; .name == "guava" and .scope == "excluded")' bomresults/bom-gradle-edge-cases.json
+        shell: bash
+      - name: repotests gradle lockfiles
+        run: |
+          # The committed gradle.lockfile files are the inventory source. A
+          # multi-project build keeps one lockfile per project plus the
+          # buildscript classpath lock, and the legacy
+          # gradle/dependency-locks layout reads the configuration from the
+          # file name.
+          bin/cdxgen.js -t gradle --no-install-deps test/data/gradle-lockfile/multi -o bomresults/bom-gradle-lockfile.json
+          jq -e 'any(.components[]; .group == "com.google.guava" and .name == "guava" and .version == "32.1.3-jre" and .scope == "required")' bomresults/bom-gradle-lockfile.json
+          jq -e 'any(.components[]; .group == "org.junit.jupiter" and .name == "junit-jupiter-api" and .version == "5.10.0" and .scope == "optional")' bomresults/bom-gradle-lockfile.json
+          jq -e 'any(.components[]; .group == "com.github.ben-manes" and .name == "gradle-versions-plugin" and .version == "0.50.0" and .scope == "excluded")' bomresults/bom-gradle-lockfile.json
+          jq -e 'any(.components[]; .group == "org.slf4j" and .name == "slf4j-api" and .scope == "required") and ([.components[] | select(.name == "slf4j-api")] | length == 1)' bomresults/bom-gradle-lockfile.json
+          jq -e 'all(.components[]; .name != "commons-lang3")' bomresults/bom-gradle-lockfile.json
+          bin/cdxgen.js -t gradle --no-install-deps test/data/gradle-lockfile/legacy -o bomresults/bom-gradle-lockfile-legacy.json
+          jq -e 'any(.components[]; .group == "com.google.guava" and .name == "failureaccess" and .version == "1.0.1" and .scope == "required")' bomresults/bom-gradle-lockfile-legacy.json
+          # The gradle-prefer-lockfile flag and the GRADLE_PREFER_LOCKFILE
+          # variable each make cdxgen read the lockfiles instead of running
+          # Gradle, even with dependency installation enabled.
+          bin/cdxgen.js -t gradle --feature-flags gradle-prefer-lockfile test/data/gradle-lockfile/multi -o bomresults/bom-gradle-lockfile-flag.json
+          jq -e 'any(.components[]; .group == "com.google.guava" and .name == "guava" and .version == "32.1.3-jre" and .scope == "required")' bomresults/bom-gradle-lockfile-flag.json
+          jq -e 'any(.components[]; .group == "org.junit.jupiter" and .name == "junit-jupiter-api" and .scope == "optional")' bomresults/bom-gradle-lockfile-flag.json
+          jq -e 'any(.components[]; .group == "com.github.ben-manes" and .name == "gradle-versions-plugin" and .scope == "excluded")' bomresults/bom-gradle-lockfile-flag.json
+          GRADLE_PREFER_LOCKFILE=true bin/cdxgen.js -t gradle test/data/gradle-lockfile/multi -o bomresults/bom-gradle-lockfile-env.json
+          jq -e 'any(.components[]; .group == "com.google.guava" and .name == "guava" and .version == "32.1.3-jre" and .scope == "required")' bomresults/bom-gradle-lockfile-env.json
+          jq -e 'any(.components[]; .group == "org.junit.jupiter" and .name == "junit-jupiter-api" and .scope == "optional")' bomresults/bom-gradle-lockfile-env.json
+          jq -e 'any(.components[]; .group == "com.github.ben-manes" and .name == "gradle-versions-plugin" and .scope == "excluded")' bomresults/bom-gradle-lockfile-env.json
+        shell: bash
+      - name: repotests gradle verification metadata
+        run: |
+          # The committed gradle/verification-metadata.xml enriches the
+          # components with the digests Gradle verified, so a lockfile-only
+          # scan carries the SHA-256 recorded next to it, and every
+          # component whose verification methods name a checksum is hashed.
+          # Coordinates the metadata knows only as a POM, such as the two
+          # BOMs of this build, stay unhashed by design.
+          bin/cdxgen.js -t gradle --no-install-deps test/data/gradle-verification/generated -o bomresults/bom-gradle-vm-generated.json
+          jq -e 'any(.components[]; .name == "jackson-databind" and any((.hashes // [])[]; .alg == "SHA-256" and .content == "d0ed5b54cb1b0bbb0828e24ce752a43a006dc188b34e3a4ae3238acc7b637418"))' bomresults/bom-gradle-vm-generated.json
+          jq -e 'all(.components[]; (((.properties // []) | any(.name == "cdx:gradle:verificationMethods" and (.value | contains("sha256")))) | not) or any((.hashes // [])[]; .alg == "SHA-256"))' bomresults/bom-gradle-vm-generated.json
+          # Two large real verification files of public Android and JVM
+          # builds, downloaded without a full clone. With the
+          # gradle-verification-fallback flag the metadata alone is the
+          # inventory source, so the BOM holds several hundred hashed
+          # components, all optional because the file cannot tell runtime
+          # dependencies from build tooling, and passes schema and deep
+          # validation. The BOM carries no dependency graph, so the
+          # scorecard controls that expect one are not part of this check.
+          mkdir -p "$RUNNER_TEMP/signal-vm/gradle" "$RUNNER_TEMP/kotlin-vm/gradle"
+          curl -fsSL -o "$RUNNER_TEMP/signal-vm/gradle/verification-metadata.xml" https://raw.githubusercontent.com/signalapp/Signal-Android/515db93fb48206d63406cbfb48c5816f6af1d9e2/gradle/verification-metadata.xml
+          curl -fsSL -o "$RUNNER_TEMP/kotlin-vm/gradle/verification-metadata.xml" https://raw.githubusercontent.com/JetBrains/kotlin/c1a2c8dbd26066d241a13c0b6e00084b4822a8f7/gradle/verification-metadata.xml
+          for project in signal-vm kotlin-vm; do
+            printf 'plugins { id '"'"'java'"'"' }\n' > "$RUNNER_TEMP/$project/build.gradle"
+            printf 'rootProject.name = "%s"\n' "$project" > "$RUNNER_TEMP/$project/settings.gradle"
+            bin/cdxgen.js -t gradle --no-install-deps --feature-flags gradle-verification-fallback "$RUNNER_TEMP/$project" -o "bomresults/bom-gradle-vm-$project.json"
+            jq -e '.components | length > 500' "bomresults/bom-gradle-vm-$project.json"
+            jq -e '[.components[] | select(any((.hashes // [])[]; .alg == "SHA-256"))] | length > 500' "bomresults/bom-gradle-vm-$project.json"
+            jq -e 'all(.components[]; .scope == "optional")' "bomresults/bom-gradle-vm-$project.json"
+            # The validator exits nonzero when scorecard controls such as
+            # signature or dependency-graph expectations fail, which a
+            # metadata-only BOM cannot satisfy, so the exit code is ignored.
+            # The jq after this still fails the step when the report is
+            # missing or does not carry the schema and deep verdicts this
+            # check is about.
+            node bin/validate.js -i "bomresults/bom-gradle-vm-$project.json" -r json -o "bomresults/validate-gradle-vm-$project.json" || true
+            jq -e '.schemaValid and .deepValid' "bomresults/validate-gradle-vm-$project.json"
+          done
+        shell: bash
+
+  jvm-tools-repotest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p bomresults
+          rm -rf $CDXGEN_TEMP_DIR && mkdir -p $CDXGEN_TEMP_DIR
+        env:
+          CI: true
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+      - name: setup sdkman
+        run: |
+          curl -s "https://get.sdkman.io" | bash
+      - name: repotests jvm build tools
+        run: |
+          # cdxgen writes its progress and decision messages to stderr, so
+          # every log captured below has to redirect stderr into the file.
+          # Explicit pin: installs maven 3.9.9 via sdkman and uses it for a
+          # wrapper-less pom project.
+          bin/cdxgen.js -t maven3.9.9 test/data/jvm-tools/maven-nowrapper -o bomresults/bom-jvm-tools-pin.json --fail-on-error 2>&1 | tee /tmp/jvm-tools-pin.log
+          # Matches whether maven 3.9.9 was installed now or already present,
+          # so a warm sdkman cache cannot break this.
+          grep -q "maven/3.9.9\|About to install maven 3.9.9" /tmp/jvm-tools-pin.log
+          jq -e '.components | length > 0' bomresults/bom-jvm-tools-pin.json
+          jq -e 'any(.components[]; .group == "org.slf4j" and .name == "slf4j-api" and .version == "2.0.7")' bomresults/bom-jvm-tools-pin.json
+          jq -e 'any(.components[]; .group == "com.fasterxml.jackson.core" and .name == "jackson-databind" and .version == "2.17.0")' bomresults/bom-jvm-tools-pin.json
+          # Idempotency: a second run must not reinstall anything.
+          bin/cdxgen.js -t maven3.9.9 test/data/jvm-tools/maven-nowrapper -o bomresults/bom-jvm-tools-pin2.json --fail-on-error > /tmp/jvm-tools-pin2.log 2>&1
+          # Assert the log has content first, so the negative check below
+          # cannot pass just because nothing was captured.
+          grep -q "Preparing environment" /tmp/jvm-tools-pin2.log
+          ! grep -q "About to install" /tmp/jvm-tools-pin2.log
+          # Automatic mode: .sdkmanrc pins are provisioned and honoured.
+          bin/cdxgen.js --feature-flags jvm-tool-setup -t java test/data/jvm-tools/sdkmanrc-full -o bomresults/bom-jvm-tools-sdkmanrc.json --fail-on-error 2>&1 | tee /tmp/jvm-tools-sdkmanrc.log
+          grep -q "Using maven 3.9.16 from the .sdkmanrc file." /tmp/jvm-tools-sdkmanrc.log
+          grep -q "Using gradle 9.6.1 from the .sdkmanrc file." /tmp/jvm-tools-sdkmanrc.log
+          grep -q "Using sbt 1.10.11 from the .sdkmanrc file." /tmp/jvm-tools-sdkmanrc.log
+          # Automatic mode keeps wrapper-pinned gradle untouched: the project
+          # wrapper provisions itself and no gradle install happens.
+          bin/cdxgen.js --feature-flags jvm-tool-setup -t java test/data/gradle-repotest -o bomresults/bom-jvm-tools-wrapper.json --fail-on-error > /tmp/jvm-tools-wrapper.log 2>&1
+          grep -q "Preparing environment" /tmp/jvm-tools-wrapper.log
+          ! grep -q "About to install gradle" /tmp/jvm-tools-wrapper.log
+          jq -e 'any(.components[]; .group == "org.slf4j" and .name == "slf4j-api" and .version == "2.0.7")' bomresults/bom-jvm-tools-wrapper.json
+        shell: bash
+
+
+  secure-mode-tests:
+    strategy:
+      fail-fast: true
+      matrix:
+        java-version: ['25']
+        os: ['ubuntu-24.04', 'ubuntu-24.04-arm', 'macos-15']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    env:
+      CDXGEN_DEBUG_MODE: verbose
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK ${{ matrix.java-version }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: ${{ matrix.java-version }}
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - uses: sbt/setup-sbt@20cf087132cf939c160f0e53f87ba33634003e3e  # v1.5.16
+      - uses: coursier/setup-action@6eefb29fad2c9de9f52a5f2cef1154195c9d4609  # v3.1.1
+        with:
+          apps: scala3 scalac
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.27.0'
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Trim CI agent
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          chmod +x contrib/free_disk_space.sh
+          ./contrib/free_disk_space.sh
+      - uses: sbt/setup-sbt@20cf087132cf939c160f0e53f87ba33634003e3e  # v1.5.16
+      - name: Install bazelisk - linux
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          curl -LO "https://github.com/bazelbuild/bazelisk/releases/download/v1.20.0/bazelisk-linux-amd64"
+          sudo mv bazelisk-linux-amd64 /usr/local/bin/bazel
+          chmod +x /usr/local/bin/bazel
+      - name: Install bazelisk - linux arm
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          curl -LO "https://github.com/bazelbuild/bazelisk/releases/download/v1.20.0/bazelisk-linux-arm64"
+          sudo mv bazelisk-linux-arm64 /usr/local/bin/bazel
+          chmod +x /usr/local/bin/bazel
+      - name: Install bazelisk - mac
+        if: matrix.os == 'macos-15'
+        run: |
+          brew install bazelisk
+      - name: Install bazelisk - windows
+        if: matrix.os == 'windows-latest'
+        run: choco install -y bazel
+      - name: pnpm install, build and test
+        run: |
+          pnpm install:frozen
+          ls -al node_modules/@cdxgen/cdxgen-plugins-bin*
+          mkdir -p repotests
+          mkdir -p bomresults
+        env:
+          CI: true
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4  # v1.346.0
+        with:
+          ruby-version: '3.4.9'
+      - name: pip install custom-json-diff
+        run: |
+          pip install custom-json-diff
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'hoolicorp/java-sec-code'
+          ref: '7f7f02a9e030736dd4ef4fa657511b26c4c5c016'  # master as of 2026-10-29
+          path: 'repotests/java-sec-code'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'quarkusio/quarkus-quickstarts'
+          path: 'repotests/quarkus-quickstarts'
+          ref: 'a13c0b8aa0882e3310caf19874cede140ebfdd7a'  # 3.17.3 as of 2026-10-29
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'aws-solutions/iot-device-simulator'
+          path: 'repotests/iot-device-simulator'
+          ref: 'ca32f733350c7a2be8e05403bed3aee3cd5bd89e'  # v3.0.9 as of 2026-10-29
+      - name: repotests - no exec
+        run: |
+          bin/cdxgen.js -t pnpm ${GITHUB_WORKSPACE} --no-recurse -o ${GITHUB_WORKSPACE}/bomresults/bom-self.json --fail-on-error
+        shell: bash
+        env:
+          NODE_OPTIONS: "--permission --allow-fs-read=${{ runner.temp }}/cdxgen-repotests/* --allow-fs-read=${{ github.workspace }}/* --allow-fs-write=${{ github.workspace }}/bomresults/bom-self.json --trace-warnings"
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+          JAVA_HOME: ""
+      - name: repotests - allowlist
+        run: |
+          bin/cdxgen.js -t pnpm ${GITHUB_WORKSPACE} --no-recurse -o ${GITHUB_WORKSPACE}/bomresults/bom-self.json --fail-on-error
+        shell: bash
+        env:
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+          JAVA_HOME: ""
+          CDXGEN_ALLOWED_COMMANDS: "node"
+          CDXGEN_ALLOWED_HOSTS: "registry.npmjs.org"
+          CDXGEN_TRACE_MODE: true
+      - name: repotests
+        run: |
+          CDXGEN_ALLOWED_COMMANDS=mvn bin/cdxgen.js -t java ${GITHUB_WORKSPACE}/repotests/java-sec-code -o ${GITHUB_WORKSPACE}/bomresults/bom-java-sec-code-1.json --fail-on-error
+          CDXGEN_ALLOWED_COMMANDS=mvn bin/cdxgen.js -t java ${GITHUB_WORKSPACE}/repotests/java-sec-code -o ${GITHUB_WORKSPACE}/bomresults/bom-java-sec-code-2.json --author foo --author bar --standard asvs-4.0.3
+          CDXGEN_ALLOWED_COMMANDS=mvn bin/cdxgen.js -t java ${GITHUB_WORKSPACE}/repotests/java-sec-code -o ${GITHUB_WORKSPACE}/bomresults/bom-java-sec-code-3.json --required-only --fail-on-error
+          CDXGEN_ALLOWED_COMMANDS=mvn bin/cdxgen.js -t java ${GITHUB_WORKSPACE}/repotests/java-sec-code -o ${GITHUB_WORKSPACE}/bomresults/bom-java-sec-code-4.json --filter postgres --filter json
+          CDXGEN_ALLOWED_COMMANDS=mvn bin/cdxgen.js -r -t quarkus ${GITHUB_WORKSPACE}/repotests/quarkus-quickstarts -o ${GITHUB_WORKSPACE}/bomresults/bom-quarkus-quickstarts-quarkus.json --no-recurse --fail-on-error
+          CDXGEN_ALLOWED_COMMANDS=npm bin/cdxgen.js -t js -o ${GITHUB_WORKSPACE}/bomresults/bom-iot.json ${GITHUB_WORKSPACE}/repotests/iot-device-simulator --fail-on-error
+        shell: bash
+        env:
+          NODE_OPTIONS: "--permission --allow-fs-read=/home/runner/* --allow-fs-read=/tmp/* --allow-fs-read=/run/user/1001/* --allow-fs-read=/opt/hostedtoolcache/* --allow-fs-write=/tmp/* --allow-fs-read=/Users/runner/* --allow-fs-read=${{ github.workspace }}/* --allow-fs-write=${{ github.workspace }}/bomresults/*.json --allow-fs-read=${{ runner.temp }}/* --allow-fs-write=${{ runner.temp }}/* --allow-child-process --trace-warnings"
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+          CDXGEN_TRACE_ID: foo
+          CDXGEN_DEBUG_MODE: debug
+
+  # The actions lockfile repositories ship .github/workflows/actions.lock,
+  # so the lock properties, the transitive closure over composite actions
+  # and the absence of drift on fully onboarded trees are checked against
+  # real files written by the gh actions-lock tool instead of fixtures.
+  actions-lock-repotests:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The matrix context is not available to a job-level `if`, so the
+        # ci:skip-windows label drops the windows leg from the matrix itself.
+        os: ${{ fromJSON(contains(github.event.pull_request.labels.*.name, 'ci:skip-windows') && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p repotests
+          mkdir -p bomresults
+        shell: bash
+        env:
+          CI: true
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'github/gh-actions-lock'
+          ref: '90ae563599cf303ff91eb5b46277ff04f5d2b4fc'  # main as of 2026-11-17
+          path: 'repotests/gh-actions-lock'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'github/actions-lockfile'
+          ref: '54969dc7fee8b1e0e22b06bd4b591c44232f831c'  # main as of 2026-11-17
+          path: 'repotests/actions-lockfile'
+      - name: repotests gh-actions-lock
+        run: |
+          bin/cdxgen.js --include-formulation repotests/gh-actions-lock -o bomresults/bom-gh-actions-lock.json
+          bom=bomresults/bom-gh-actions-lock.json
+          status=0
+          direct=$(jq '[.components[]? | select((.properties // []) | any(.name == "cdx:github:action:uses"))] | length' "$bom")
+          echo "direct actions $direct"
+          [ "$direct" -eq 4 ] || { echo "FAIL: expected 4 direct action components"; status=1; }
+          locked=$(jq '[.components[]? | select((.properties // []) | any(.name == "cdx:github:action:uses")) | select((.properties // []) | any(.name == "cdx:github:action:isLocked" and .value == "true"))] | length' "$bom")
+          echo "locked direct actions $locked"
+          [ "$locked" -eq 4 ] || { echo "FAIL: expected 4 locked direct actions"; status=1; }
+          missing_commit=$(jq '[.components[]? | select((.properties // []) | any(.name == "cdx:github:action:isLocked" and .value == "true")) | select(((.properties // []) | any(.name == "cdx:github:lock:commit")) | not)] | length' "$bom")
+          echo "locked actions without commit $missing_commit"
+          [ "$missing_commit" -eq 0 ] || { echo "FAIL: locked actions must carry cdx:github:lock:commit"; status=1; }
+          transitive=$(jq '[.components[]? | select((.properties // []) | any(.name == "cdx:github:action:isTransitive" and .value == "true"))] | length' "$bom")
+          echo "transitive actions $transitive"
+          [ "$transitive" -eq 3 ] || { echo "FAIL: expected 3 transitive actions behind cli/gh-extension-precompile"; status=1; }
+          attest=$(jq '[.components[]? | select(((.properties // []) | any(.name == "cdx:github:lock:commit" and .value == "a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32")) and ((.properties // []) | any(.name == "cdx:github:lock:ref" and .value == "v4.1.0")))] | length' "$bom")
+          echo "commit-keyed attest-build-provenance join $attest"
+          [ "$attest" -eq 1 ] || { echo "FAIL: the commit-keyed attest-build-provenance entry must join with ref v4.1.0"; status=1; }
+          version=$(jq -r '.metadata.properties[]? | select(.name == "cdx:github:lockfile:version") | .value' "$bom")
+          echo "lockfile version $version"
+          [ "$version" = "v0.0.3" ] || { echo "FAIL: expected lockfile version v0.0.3"; status=1; }
+          drift=$(jq '[.metadata.properties[]? | select(.name as $n | ["cdx:github:lockfile:unlockedRefs", "cdx:github:lockfile:refMismatches", "cdx:github:lockfile:staleEntries", "cdx:github:lockfile:unonboardedWorkflows"] | index($n)) | select(.value != "0")] | length' "$bom")
+          echo "non-zero drift counts $drift"
+          [ "$drift" -eq 0 ] || { echo "FAIL: the onboarded repository must report no drift"; status=1; }
+          exit $status
+        shell: bash
+        env:
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+      - name: Remove the gh-actions-lock tree
+        if: always()
+        run: rm -rf repotests/gh-actions-lock
+        shell: bash
+      - name: repotests actions-lockfile
+        run: |
+          bin/cdxgen.js --include-formulation repotests/actions-lockfile -o bomresults/bom-actions-lockfile.json
+          bom=bomresults/bom-actions-lockfile.json
+          status=0
+          direct=$(jq '[.components[]? | select((.properties // []) | any(.name == "cdx:github:action:uses"))] | length' "$bom")
+          echo "direct actions $direct"
+          [ "$direct" -eq 4 ] || { echo "FAIL: expected 4 direct action components"; status=1; }
+          locked=$(jq '[.components[]? | select((.properties // []) | any(.name == "cdx:github:action:uses")) | select((.properties // []) | any(.name == "cdx:github:action:isLocked" and .value == "true"))] | length' "$bom")
+          echo "locked direct actions $locked"
+          [ "$locked" -eq 4 ] || { echo "FAIL: expected 4 locked direct actions"; status=1; }
+          missing_commit=$(jq '[.components[]? | select((.properties // []) | any(.name == "cdx:github:action:isLocked" and .value == "true")) | select(((.properties // []) | any(.name == "cdx:github:lock:commit")) | not)] | length' "$bom")
+          echo "locked actions without commit $missing_commit"
+          [ "$missing_commit" -eq 0 ] || { echo "FAIL: locked actions must carry cdx:github:lock:commit"; status=1; }
+          transitive=$(jq '[.components[]? | select((.properties // []) | any(.name == "cdx:github:action:isTransitive" and .value == "true"))] | length' "$bom")
+          echo "transitive actions $transitive"
+          [ "$transitive" -eq 0 ] || { echo "FAIL: the v0.0.2 lockfile records no uses lists, so no transitive actions are expected"; status=1; }
+          version=$(jq -r '.metadata.properties[]? | select(.name == "cdx:github:lockfile:version") | .value' "$bom")
+          echo "lockfile version $version"
+          [ "$version" = "v0.0.2" ] || { echo "FAIL: expected the v0.0.2 lockfile to report version v0.0.2"; status=1; }
+          drift=$(jq '[.metadata.properties[]? | select(.name as $n | ["cdx:github:lockfile:unlockedRefs", "cdx:github:lockfile:refMismatches", "cdx:github:lockfile:staleEntries", "cdx:github:lockfile:unonboardedWorkflows"] | index($n)) | select(.value != "0")] | length' "$bom")
+          echo "non-zero drift counts $drift"
+          [ "$drift" -eq 0 ] || { echo "FAIL: the onboarded repository must report no drift"; status=1; }
+          exit $status
+        shell: bash
+        env:
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-repotests
+      - name: Remove the actions-lockfile tree
+        if: always()
+        run: rm -rf repotests/actions-lockfile
+        shell: bash
+
+  introspection:
+    # The build-introspection vendored fixture matrix: healthy rows must stay
+    # silent, ceiling and unsupported rows must be reported without noise, and
+    # the two vendored transition rows must repair through the actions their
+    # own reports emitted. Group B and C need only manifests and lockfiles;
+    # the maven transition needs java and maven, which the hosted runners
+    # provide.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip-repotests') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      # go-smoke ships no go.sum, so its `resolved` row needs a real go
+      # toolchain; the macOS images carry none. The row skips itself when go
+      # is absent, and this keeps it measured on all three platforms.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.27.0'
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed  # v2.0.5
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          deno-version: 2.9.6
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          bun-version: 1.3.14
+      - name: pnpm install
+        run: pnpm install:frozen
+      - name: Vendored introspection matrix
+        run: bash ci/introspection-tests.sh
+        shell: bash
+        env:
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-introspection
+      - name: Cross-runtime gate (deno and bun)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          bash ci/introspection-tests.sh --with-runtimes
+        shell: bash
+        env:
+          CDXGEN_TEMP_DIR: ${{ runner.temp }}/cdxgen-introspection
+      - name: Checkout the public repo row
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          repository: 'hoolicorp/java-sec-code'
+          ref: '7f7f02a9e030736dd4ef4fa657511b26c4c5c016'  # master as of 2026-10-29
+          path: 'repotests/java-sec-code'
+      - name: Public repo passes the fidelity gate
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir -p bomresults
+          node bin/cdxgen.js --profile introspect --introspect-fail-below 70 -t java --no-install-deps -o bomresults/introspection-java-sec-code.json repotests/java-sec-code
+        shell: bash

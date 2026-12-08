@@ -1,0 +1,75 @@
+# This template requires Lima v0.7.0 or later
+images:
+- location: "https://download.opensuse.org/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2"
+  arch: "x86_64"
+- location: "https://download.opensuse.org/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.aarch64-Cloud.qcow2"
+  arch: "aarch64"
+mounts:
+- location: "~"
+- location: "/tmp/cdxgen"
+  writable: true
+containerd:
+  system: true
+  user: true
+env:
+  MAVEN_VERSION: 3.9.9
+  SBT_VERSION: 1.10.10
+  GRADLE_VERSION: 8.12.1
+  MAVEN_HOME: /.sdkman/candidates/maven/current
+  MAVEN_CMD: /.sdkman/candidates/maven/current/bin/mvn
+  GRADLE_HOME: /.sdkman/candidates/gradle/current
+  GRADLE_CMD: /.sdkman/candidates/gradle/current/bin/gradle
+  SBT_HOME: /.sdkman/candidates/sbt/current
+  SBT_CMD: /.sdkman/candidates/sbt/current/bin/sbt
+  SDKMAN_DIR: /.sdkman
+  SDKMAN_CANDIDATES_DIR: /.sdkman/candidates
+  NVM_DIR: /.nvm
+provision:
+- mode: dependency
+  skipDefaultDependencyResolution: false
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    zypper refresh
+    zypper --non-interactive update
+    zypper --non-interactive install -l --no-recommends git-core \
+      python311 python311-pip python311-devel wget zip unzip make gawk bzip2 findutils java-21-openjdk-devel libicu-devel rust1.78 cargo1.78 \
+      gcc13 gcc13-c++ gcc13-fortran nodejs20 nodejs20-devel npm20 corepack20 \
+      clang7 llvm7 llvm7-devel libcurl-devel libjpeg62-devel libmariadb-devel \
+      postgresql-devel postgresql-server-devel libopenssl-devel libopenblas_pthreads-devel lapacke-devel
+    update-alternatives --install /usr/bin/cc cc /usr/bin/gcc-13 10
+    update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 10
+    update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 10
+    update-alternatives --install /usr/bin/gfortran gfortran /usr/bin/gfortran-13 10
+    update-alternatives --install /usr/bin/python python /usr/bin/python3.11 10
+    update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 10
+    python -m pip install --no-cache-dir --upgrade pip virtualenv
+    python -m pip install --no-cache-dir poetry pipenv blint custom-json-diff owasp-depscan uv
+- mode: system
+  script: |
+    #!/bin/bash
+    set -e -o pipefail
+    export MAVEN_VERSION=3.9.12
+    export SBT_VERSION=1.12.9
+    export GRADLE_VERSION=9.3.0
+    export MAVEN_HOME="/.sdkman/candidates/maven/${MAVEN_VERSION}"
+    export GRADLE_HOME="/.sdkman/candidates/gradle/${GRADLE_VERSION}"
+    export SBT_HOME="/.sdkman/candidates/sbt/${SBT_VERSION}"
+    export SDKMAN_DIR=/.sdkman
+    export SDKMAN_CANDIDATES_DIR=/.sdkman/candidates
+    export PATH=${PATH}:${MAVEN_HOME}/bin:${GRADLE_HOME}/bin:${SBT_HOME}/bin:/usr/local/bin:
+    curl -s "https://get.sdkman.io" | bash
+    echo -e "sdkman_auto_answer=true\nsdkman_selfupdate_feature=false\nsdkman_auto_env=true\nsdkman_curl_connect_timeout=60\nsdkman_curl_max_time=0" >> /.sdkman/etc/config
+    source "/.sdkman/bin/sdkman-init.sh"
+    sdk install maven $MAVEN_VERSION || true
+    sdk install gradle $GRADLE_VERSION || true
+    sdk install sbt $SBT_VERSION || true
+    mkdir -p /opt
+    curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
+    npm install -g node-gyp @cdxgen/cdxgen --omit=dev
+    npx node-gyp install
+    node -v
+    npm -v
+    gcc --version
+    zypper clean -a
+    cdxgen --version

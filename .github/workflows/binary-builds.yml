@@ -1,0 +1,438 @@
+name: Binary builds
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/**'
+      - '.github/workflows/binary-builds.yml'
+      - '.nvmrc'
+      - '.pnpmfile.cjs'
+      - 'bin/**'
+      - 'data/**'
+      - 'index.cjs'
+      - 'lib/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '!**.poku.js'
+  push:
+    branches:
+      - release/*
+    tags:
+      - 'v*'
+    paths:
+      - '.github/scripts/**'
+      - '.github/workflows/binary-builds.yml'
+      - '.nvmrc'
+      - '.pnpmfile.cjs'
+      - 'bin/**'
+      - 'data/**'
+      - 'index.cjs'
+      - 'lib/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '!**.poku.js'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token
+permissions: {}
+
+jobs:
+  binaries:
+    if: github.repository == 'cdxgen/cdxgen'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ darwin, linux, windows ]
+        arch: [ amd64, arm64]
+        libc: [ gnu, musl ]
+        exclude:
+          # musl can only be built on linux
+          - os: darwin
+            libc: musl
+          - os: windows
+            libc: musl
+        include:
+          # Set all the runners
+          - os: darwin
+            arch: amd64
+            runner: macos-15-intel
+            ext: ''
+          - os: darwin
+            arch: arm64
+            runner: macos-15
+            ext: ''
+          - os: linux
+            arch: amd64
+            runner: ubuntu-24.04
+            ext: ''
+            prepare: |
+              sh ./.github/scripts/setup-upx.sh 5.1.1 upx-5.1.1-amd64_linux.tar.xz 1ff660454227861e00772f743f66b900072116b9dc24f6ee28b97cce88a7828a
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            ext: ''
+            prepare: |
+              sh ./.github/scripts/setup-upx.sh 5.1.1 upx-5.1.1-arm64_linux.tar.xz a307c2c821eeab47607ba5c232408b22ab884cca13884682508b98f7308b8443
+          - os: windows
+            arch: amd64
+            runner: windows-2022
+            ext: .exe
+          - os: windows
+            arch: arm64
+            runner: windows-11-arm
+            ext: .exe
+          # Set musl configurations
+          - os: linux
+            # bookworm, not bullseye: the atom linux-gnu native images are
+            # linked against GLIBC_2.34, which bullseye (2.31) does not provide,
+            # so the bundled atom payload cannot start there.
+            image: php:8.4-bookworm@sha256:496b5e02fe9fe44fcfb715023b931048111dc4e0bc719789d83c906be9f04b05
+            libc-suffix: ''
+            node-download-url: https://nodejs.org/dist/
+            ext: ''
+            prepare: |
+              apt update
+              apt install -y curl xz-utils python3 python3-dev python3-pip
+              ARCH="amd64"
+              UPX_SHA256="1ff660454227861e00772f743f66b900072116b9dc24f6ee28b97cce88a7828a"
+              if [ "$(uname -m)" = "aarch64" ]; then
+                ARCH="arm64"
+                UPX_SHA256="a307c2c821eeab47607ba5c232408b22ab884cca13884682508b98f7308b8443"
+              fi
+              sh ./.github/scripts/setup-upx.sh 5.1.1 "upx-5.1.1-${ARCH}_linux.tar.xz" "$UPX_SHA256"
+          - os: linux
+            libc: musl
+            # PHP here only runs Composer, for the binaries' own SBOMs; nothing
+            # is compiled against the container's musl. 8.4-alpine3.21 was last
+            # rebuilt on 2025-11-22 and 8.4-alpine3.22 on 2026-06-06, so
+            # neither receives PHP updates; alpine3.23 is the oldest branch
+            # the php image still updates.
+            image: php:8.4-alpine3.23@sha256:cfad62ae579344f0da20710517cd251777cb4e3cd824dd201d4169719d95fcbd
+            libc-suffix: -musl
+            node-download-url: https://unofficial-builds.nodejs.org/download/release
+            ext: ''
+            prepare: |
+              # binutils provides strip, which caxa 4 uses to strip the bundled
+              # node binary; without it caxa bundles node unstripped.
+              apk add --no-cache bash curl libstdc++ xz binutils
+              ARCH="amd64"
+              UPX_SHA256="1ff660454227861e00772f743f66b900072116b9dc24f6ee28b97cce88a7828a"
+              if [ "$(uname -m)" = "aarch64" ]; then
+                ARCH="arm64"
+                UPX_SHA256="a307c2c821eeab47607ba5c232408b22ab884cca13884682508b98f7308b8443"
+              fi
+              sh ./.github/scripts/setup-upx.sh 5.1.1 "upx-5.1.1-${ARCH}_linux.tar.xz" "$UPX_SHA256"
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write  # needed to issue a GH release or uploading release assets
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        if: ${{ matrix.os != 'linux' }}
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        if: ${{ matrix.os != 'linux' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      # darwin-amd64 and windows-arm64 get atom's jar payload rather than a
+      # native image, and those jars are class-file version 67 (Java 23). The
+      # runner images default to JDK 21, which cannot load them, so the atom
+      # smoke test below needs a JDK of its own. 23 rather than the 24 the rest
+      # of the workflows pin: Temurin publishes no 24 build for windows/aarch64,
+      # and 23 is the version the payload actually requires.
+      - name: Use Java
+        if: ${{ matrix.os != 'linux' }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '23'
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - name: Install php and composer
+        if: ${{ matrix.os == 'darwin' }}
+        run: brew install php composer
+      - name: Get user info
+        id: user_info
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          echo -n "user=$(id -u):$(id -g)" >> $GITHUB_OUTPUT
+      - name: Build for linux
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          cat << "EOF" > build-in-docker.sh
+          #!/bin/sh
+          set -e
+          ${{ matrix.prepare }}
+          exec bash << "BASH_EOF"
+          set -e
+          export NVM_DIR="$HOME/.nvm"
+          mkdir -p "$NVM_DIR"
+          touch "$HOME/.bashrc" "$HOME/.profile"
+          NVM_VERSION=$(awk 'BEGIN {ORS=""}; FNR==2 {print $1}' .versions/nvm)
+          curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/$NVM_VERSION/install.sh | bash
+          if [[ "${{ matrix.libc }}" == "musl" ]]; then
+            sed -i 's/x64) NVM_ARCH=x64-musl ;;/*) NVM_ARCH="${NVM_ARCH}-musl" ;;/g' "$NVM_DIR/nvm.sh"
+          fi
+          [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh" --no-use
+          nvm install
+          # Install the exact pnpm version this repo pins. An unpinned `pnpm`
+          # installs whatever is latest at build time, which then switches
+          # itself to the packageManager version and verifies that release's
+          # platform binary against the npm registry — a network dependency and
+          # a version skew on every build. release/12.0.x hit the failure mode:
+          # its pinned pnpm 10.x published no musl build, so on Alpine the
+          # verification failed with "Cannot verify the identity of the
+          # @pnpm/exe.linux-x64 native binary" and the build aborted. The
+          # version pinned here does ship musl binaries, so this is prevention
+          # rather than repair, and it matches what pnpm/action-setup does for
+          # the other platforms.
+          npm install --global "pnpm@$(node -p "require('./package.json').packageManager.split('pnpm@')[1].split('+')[0]")"
+          curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+          
+          export TARGET_OS="${{ matrix.os }}"
+          export TARGET_ARCH="${{ matrix.arch }}"
+          export TARGET_LIBC="${{ matrix.libc }}"
+           bash .github/scripts/build-standalone.sh
+          chown -R ${{ steps.user_info.outputs.user }} .
+          BASH_EOF
+          EOF
+          chmod +x build-in-docker.sh
+          
+          docker run --rm \
+            --network host \
+            -v "${{ github.workspace }}:${{ github.workspace }}" \
+            -w "${{ github.workspace }}" \
+            -e NVM_NODEJS_ORG_MIRROR="${{ matrix.node-download-url }}" \
+            -e FETCH_LICENSE=true \
+            ${{ matrix.image }} \
+            /bin/sh build-in-docker.sh
+      - name: Build for darwin
+        if: ${{ matrix.libc == 'gnu' && matrix.os == 'darwin' }}
+        run: bash .github/scripts/build-standalone.sh
+        env:
+          FETCH_LICENSE: true
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          TARGET_LIBC: ${{ matrix.libc }}
+      - name: Build for windows
+        if: ${{ matrix.libc == 'gnu' && matrix.os == 'windows' }}
+        run: ./.github/scripts/build-standalone.ps1
+        shell: pwsh
+        env:
+          FETCH_LICENSE: true
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          TARGET_LIBC: ${{ matrix.libc }}
+      - name: Correct filenames # <name>-<os>-<arch>[-<libc-suffix>][-<variant>][.ext]
+        run: |
+          # Rename to temporary name -- fix for renaming to the same name, which does not work
+          mv aibom${{ matrix.ext }} _aibom
+          mv cdxgen${{ matrix.ext }} _cdxgen
+          mv cdxgen-slim${{ matrix.ext }} _cdxgen-slim
+          mv cbom${{ matrix.ext }} _cbom
+          mv obom${{ matrix.ext }} _obom
+          mv saasbom${{ matrix.ext }} _saasbom
+          if [[ -e "tracebom${{ matrix.ext }}" ]]; then
+            mv tracebom${{ matrix.ext }} _tracebom
+          fi
+          mv cdx-audit${{ matrix.ext }} _cdx-audit
+          mv cdx-verify${{ matrix.ext }} _cdx-verify
+          mv cdx-sign${{ matrix.ext }} _cdx-sign
+          mv cdx-validate${{ matrix.ext }} _cdx-validate
+          mv cdx-convert${{ matrix.ext }} _cdx-convert
+          mv hbom${{ matrix.ext }} _hbom
+          mv hbom-slim${{ matrix.ext }} _hbom-slim
+
+          # Rename to the correct name
+          mv _aibom aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _cdxgen cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _cdxgen-slim cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}
+          mv _cbom cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _obom obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _saasbom saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          if [[ -e _tracebom ]]; then
+            mv _tracebom tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          fi
+          mv _cdx-audit cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _cdx-verify cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _cdx-sign cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _cdx-validate cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _cdx-convert cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _hbom hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}
+          mv _hbom-slim hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}
+
+          # Rename sbom to correct name
+          mv .aibom-postbuild.cdx.json aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .cdxgen-postbuild.cdx.json cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .cdxgen-slim-postbuild.cdx.json cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim-postbuild.cdx.json
+          mv .cbom-postbuild.cdx.json cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .obom-postbuild.cdx.json obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .saasbom-postbuild.cdx.json saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          if [[ -e .tracebom-postbuild.cdx.json ]]; then
+            mv .tracebom-postbuild.cdx.json tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          fi
+          mv .cdx-audit-postbuild.cdx.json cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .cdx-verify-postbuild.cdx.json cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .cdx-sign-postbuild.cdx.json cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .cdx-validate-postbuild.cdx.json cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .cdx-convert-postbuild.cdx.json cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .hbom-postbuild.cdx.json hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-postbuild.cdx.json
+          mv .hbom-slim-postbuild.cdx.json hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim-postbuild.cdx.json
+        shell: bash
+      - name: Enforce binary size thresholds
+        shell: bash
+        env:
+          FAT_MAX_BYTES: 301989888 # 288 MiB
+          SLIM_MAX_BYTES: 104857600 # 100 MiB
+        run: |
+          set -euo pipefail
+          artifacts=(
+            "aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}"
+            "cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+            "hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}"
+            "tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}"
+          )
+          for artifact in "${artifacts[@]}"; do
+            if [[ -e "$artifact" ]]; then
+              size_bytes="$(wc -c < "$artifact" | tr -d '[:space:]')"
+              max_bytes="$FAT_MAX_BYTES"
+              if [[ "$artifact" == *-slim${{ matrix.ext }} ]]; then
+                max_bytes="$SLIM_MAX_BYTES"
+              fi
+              if (( size_bytes > max_bytes )); then
+                echo "Binary size threshold exceeded: $artifact is ${size_bytes} bytes; limit is ${max_bytes} bytes." >&2
+                exit 1
+              fi
+              echo "Binary size OK: $artifact is ${size_bytes} bytes (limit ${max_bytes})."
+            fi
+          done
+      - name: Generate checksums for darwin
+        if: ${{ matrix.os == 'darwin' }}
+        run: |
+          shasum -a 256 aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }} > cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}.sha256
+          shasum -a 256 cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          shasum -a 256 hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }} > hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}.sha256
+          shasum -a 256 tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+      - name: Generate checksums for linux
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          sha256sum aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }} > cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}.sha256
+          sha256sum cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          sha256sum hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }} > hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}.sha256
+          sha256sum tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }} > tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+      - name: Generate checksums for windows
+        if: ${{ matrix.os == 'windows' }}
+        run: |
+          (Get-FileHash .\aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}).hash | Out-File -FilePath .\cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}.sha256
+          (Get-FileHash .\cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+          (Get-FileHash .\hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}).hash | Out-File -FilePath .\hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}-slim${{ matrix.ext }}.sha256
+          (Get-FileHash .\tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}).hash | Out-File -FilePath .\tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}${{ matrix.ext }}.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: cdx-binaries-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}
+          path: |
+            aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+          if-no-files-found: error
+      - name: Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            aibom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdxgen-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            obom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            saasbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-audit-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-verify-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-sign-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-validate-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            cdx-convert-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            hbom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+            tracebom-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.libc-suffix }}*
+ 
+  retry:
+    needs: binaries
+    if: failure() && fromJSON(github.run_attempt) < 2
+    runs-on: ubuntu-latest
+    concurrency:
+      group: retry-${{ github.run_id }}
+      cancel-in-progress: true
+    permissions:
+      actions: write
+    steps:
+      - name: Validate run_id format
+        run: |
+          if ! [[ "${{ github.run_id }}" =~ ^[0-9]+$ ]]; then
+            echo "Invalid run_id: ${{ github.run_id }}"
+            exit 1
+          fi
+
+      - name: Trigger rerun workflow
+        run: |
+          echo "Triggering rerun for run_id: ${{ github.run_id }}"
+          gh workflow run rerun-workflow.yml \
+            -R ${{ github.repository }} \
+            -F run_id=${{ github.run_id }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,165 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
+  "assist": {
+    "actions": {
+      "source": {
+        "organizeImports": {
+          "level": "on",
+          "options": {
+            "groups": [
+              ":NODE:",
+              ":BLANK_LINE:",
+              ":PACKAGE:",
+              ":BLANK_LINE:",
+              "**"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "javascript": {
+    "globals": ["arguments", "mermaid"]
+  },
+  "markdown": {
+    "formatter": {
+      "enabled": false
+    }
+  },
+  "yaml": {
+    "formatter": {
+      "enabled": false
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "includes": [
+      "**",
+      "!cdxgen-plugins-bin/**",
+      "!contrib/**",
+      "!data/**",
+      "!test/**",
+      "!types/**",
+      "!docs/**",
+      "!test/repotests/**",
+      "!lib/validator/generated/**"
+    ],
+    "rules": {
+      "preset": "recommended",
+      "complexity": {
+        "noForEach": "off",
+        "useLiteralKeys": "off",
+        "noUselessEscapeInRegex": "off",
+        "noUselessTernary": "warn",
+        "noUselessContinue": "warn",
+        "noArguments": "off"
+      },
+      "correctness": {
+        "noUndeclaredVariables": "error",
+        "noConstAssign": "error",
+        "noConstantCondition": "error",
+        "noUnreachable": "info",
+        "noUnusedFunctionParameters": "warn",
+        "noUnusedVariables": {
+          "options": {
+            "ignoreRestSiblings": true
+          },
+          "level": "warn"
+        }
+      },
+      "performance": {
+        "noDelete": "off"
+      },
+      "style": {
+        "noParameterAssign": "off",
+        "noShoutyConstants": "warn",
+        "noUselessElse": "warn",
+        "useAsConstAssertion": "error",
+        "useDefaultParameterLast": "error",
+        "useEnumInitializers": "error",
+        "useSelfClosingElements": "error",
+        "useSingleVarDeclarator": "error",
+        "noUnusedTemplateLiteral": "error",
+        "useNumberNamespace": "error",
+        "noInferrableTypes": "error"
+      },
+      "suspicious": {
+        "noAssignInExpressions": "off",
+        "noDoubleEquals": "warn",
+        "noAsyncPromiseExecutor": "warn",
+        "noControlCharactersInRegex": "error",
+        "noDebugger": "error",
+        "noEmptyBlockStatements": "warn",
+        "noDuplicateElseIf": "warn",
+        "useAdjacentOverloadSignatures": "off"
+      },
+      "nursery": {}
+    }
+  },
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true,
+    "defaultBranch": "master"
+  },
+  "formatter": {
+    "enabled": true,
+    "includes": [
+      "**",
+      "!cdxgen-plugins-bin/**",
+      "!contrib/**",
+      "!data/**",
+      "!test/**",
+      "!types/**",
+      "!docs/**",
+      "!test/repotests/**",
+      "!lib/validator/generated/**"
+    ],
+    "indentStyle": "space",
+    "indentWidth": 2
+  },
+  "files": {
+    "maxSize": 5242880,
+    "includes": [
+      "**",
+      "!cdxgen-plugins-bin",
+      "!contrib",
+      "!data",
+      "!test",
+      "!types",
+      "!**/docs",
+      "!**/doc",
+      "!**/*.html",
+      "!**/*.css",
+      "!test/repotests",
+      "!lib/validator/generated",
+      "!lib/third-party/arborist/snapshots"
+    ]
+  },
+  "overrides": [
+    {
+      "includes": ["lib/third-party/**"],
+      "linter": {
+        "rules": {
+          "complexity": {
+            "useOptionalChain": "off"
+          },
+          "correctness": {
+            "noConstantCondition": "off",
+            "noConstructorReturn": "off",
+            "noUnusedFunctionParameters": "off",
+            "noUnusedVariables": "off"
+          },
+          "style": {
+            "noUselessElse": "off",
+            "useTemplate": "off"
+          },
+          "suspicious": {
+            "noEmptyBlockStatements": "off",
+            "noFallthroughSwitchClause": "off"
+          }
+        }
+      }
+    }
+  ]
+}

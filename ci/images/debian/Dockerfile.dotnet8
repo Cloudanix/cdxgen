@@ -1,0 +1,142 @@
+# Base-image
+FROM mcr.microsoft.com/dotnet/sdk:8.0.428-bookworm-slim@sha256:1b955f179b02df4f0eb5fadedaa898cbe44d620a64aab52eec72c8e91d1355b5 AS base
+
+ARG DEBIAN_REPO
+ARG GITHUB_RAW_URL=https://raw.githubusercontent.com
+ARG GITHUB_URL=https://github.com
+ARG NODE_26
+ARG NODE_VERSION=${NODE_26}
+ARG NODEJS_DIST_URL
+ARG NPM_REPO
+ARG NUGET_REPO
+ARG NVM
+ARG NVM_VERSION=${NVM:-v0.41.0}
+ARG PIP_CONFIG
+
+ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_GENERATE_ASPNET_CERTIFICATE=false \
+    DOTNET_NOLOGO=true \
+    DOTNET_RUNNING_IN_CONTAINER=true \
+    DOTNET_USE_POLLING_FILE_WATCHER=false \
+    NUGET_XMLDOC_MODE=skip \
+    NVM_DIR="/opt/.nvm" \
+    PYTHONPATH=/opt/pypi
+ENV PATH=${PATH}:/usr/local/bin:${NVM_DIR}/versions/node/v${NODE_VERSION}/bin
+
+COPY ci/images/debian/install.sh /tmp/
+COPY ci/images/nuget /usr/lib/nuget
+
+COPY ci/images/common/mirrors.sh /tmp/common/mirrors.sh
+
+RUN set -e; \
+    . /tmp/common/mirrors.sh; \
+    mirrors_on; \
+    if [ -n "$NUGET_REPO" ]; then \
+      dotnet nuget remove source "nuget.org"; \
+      dotnet nuget add source "$NUGET_REPO/index.json" --name "nexus"; \
+    fi; \
+    apt-get update \
+ && apt-get install -qq -y --no-install-recommends \
+      autoconf-archive \
+      autotools-dev \
+      bash \
+      bzip2 \
+      curl \
+      gawk \
+      gcc \
+      gettext \
+      git-core \
+      g++ \
+      intltool \
+      libadwaita-1-dev \
+      make \
+      unzip \
+      zip \
+ && apt-get install -qq -y \
+      build-essential \
+      locales \
+      mono-devel \
+      mono-xbuild \
+      nuget \
+      python3 \
+      python3-dev \
+      python3-pip \
+ && chmod +x /tmp/install.sh \
+ && /tmp/install.sh \
+ && rm /tmp/install.sh \
+ && pip install \
+      --no-cache-dir \
+      --target ${PYTHONPATH} \
+      --upgrade \
+        atom-tools \
+        blint \
+ && node -v \
+ && npm -v \
+ && apt-get purge -y --auto-remove \
+      -o APT::AutoRemove::RecommendsImportant=false \
+ && mv /usr/lib/nuget/nuget.exe /usr/lib/nuget/NuGet.exe \
+ && dotnet --list-sdks \
+ && ARCH_NAME="$(dpkg --print-architecture)"; \
+    case "${ARCH_NAME##*-}" in \
+      'amd64' | 'x86_64') \
+        dotnet workload install \
+          android \
+          wasm-tools \
+          wasm-tools-net6 \
+          wasm-tools-net7 \
+        ;; \
+      'aarch64' | 'arm64') \
+        dotnet workload install \
+          wasm-tools \
+        ;; \
+      *) \
+        echo >&2 "error: unsupported architecture: '$ARCH_NAME'"; \
+        exit 1 \
+        ;; \
+    esac; \
+    dotnet workload list \
+ && nuget help \
+ && if [ -n "$NUGET_REPO" ]; then \
+      dotnet nuget remove source "nexus"; \
+      dotnet nuget add source "https://api.nuget.org/v3/index.json" --name "nuget.org"; \
+    fi \
+ && rm -rf /var/lib/apt/lists/* /tmp/common \
+    && mirrors_off
+
+# dosai for .NET evidence. The framework-dependent dosai in cdxgen-plugins-bin
+# needs a .NET 11 runtime, so this image runs the self-contained -full build.
+ENV DOSAI_CMD=/opt/dosai/dosai
+COPY ci/images/common/install-dosai.sh /tmp/install-dosai.sh
+RUN sh /tmp/install-dosai.sh && rm /tmp/install-dosai.sh
+
+CMD ["/bin/bash"]
+
+
+# cdxgen-builder-image
+FROM base AS cdxgen-builder
+
+ARG DEBIAN_REPO
+ARG NODEJS_DIST_URL
+ARG NPM_REPO
+ARG PIP_CONFIG
+
+ENV NODE_COMPILE_CACHE="/opt/cdxgen-node-cache"
+
+COPY . /opt/cdxgen
+COPY ci/images/common/ /tmp/common/
+
+RUN sh /tmp/common/cdxgen-build.sh
+
+# cdxgen-image
+FROM base AS cdxgen
+
+ENV CDXGEN_IN_CONTAINER=true \
+    NODE_COMPILE_CACHE="/opt/cdxgen-node-cache" \
+    PATH=${PATH}:${PYTHONPATH}/bin:/opt/cdxgen/node_modules/.bin
+
+COPY --from=cdxgen-builder /opt/cdxgen /opt/cdxgen
+COPY --from=cdxgen-builder /opt/cdxgen-node-cache /opt/cdxgen-node-cache
+
+WORKDIR /app
+
+ENTRYPOINT ["node", "/opt/cdxgen/bin/cdxgen.js"]

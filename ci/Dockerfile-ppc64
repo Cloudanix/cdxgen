@@ -1,109 +1,138 @@
-FROM almalinux:9.3-minimal
+FROM ghcr.io/almalinux/10-minimal:10.3@sha256:37494fde965664316a6ce8579baec3bd9830ce150278ac1d39a94a06fbd35243
+
+# Disables the HotSpot Base64 intrinsic that Java4Shell (CVE-2026-114938) abuses on
+# x86-64 CPUs with AVX-512 VBMI. The flag is harmless on other platforms, and
+# -XX:+IgnoreUnrecognizedVMOptions lets JDK 8 start with it.
+ENV JAVA_TOOL_OPTIONS="-XX:+IgnoreUnrecognizedVMOptions -XX:-UseBASE64Intrinsics"
 
 LABEL maintainer="cyclonedx" \
       org.opencontainers.image.authors="Prabhu Subramanian <prabhu@appthreat.com>" \
-      org.opencontainers.image.source="https://github.com/cyclonedx/cdxgen" \
-      org.opencontainers.image.url="https://github.com/cyclonedx/cdxgen" \
-      org.opencontainers.image.version="9.10.x" \
+      org.opencontainers.image.source="https://github.com/cdxgen/cdxgen" \
+      org.opencontainers.image.url="https://github.com/cdxgen/cdxgen" \
+      org.opencontainers.image.version="latest" \
       org.opencontainers.image.vendor="cyclonedx" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.title="cdxgen" \
-      org.opencontainers.image.description="Container image for cyclonedx cdxgen SBOM generator" \
-      org.opencontainers.docker.cmd="docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t ghcr.io/cyclonedx/cdxgen-ppc64 -r /app --server"
+      org.opencontainers.image.description="Container image for cdxgen SBOM generator" \
+      org.opencontainers.docker.cmd="docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t ghcr.io/cdxgen/cdxgen-ppc64 -r /app --server"
 
-ARG SBT_VERSION=1.9.8
-ARG MAVEN_VERSION=3.9.6
-ARG GRADLE_VERSION=8.5
-ARG GO_VERSION=1.21.5
+ARG SBT_VERSION=1.13.1
+# renovate: datasource=maven lookupName=org.apache.maven:maven
+ARG MAVEN_VERSION=3.10.2
+# renovate: datasource=gradle-version depName=gradle
+ARG GRADLE_VERSION=9.9.3
+# renovate: datasource=golang-version depName=golang
+ARG GO_VERSION=1.27.4
+ARG PYTHON_VERSION=3.12
+# AlmaLinux's own nodejs package trails the upstream security releases, so the
+# official build for this version is installed instead.
+# renovate: datasource=node-version depName=node
+ARG NODE_VERSION=26.13.1
+# pecl.php.net no longer answers the release lookup `pecl install timezonedb`
+# relies on (rest/r/timezonedb/allreleases2.xml is a 404), so the release
+# tarball is pinned by checksum and installed from a local file.
+ARG TIMEZONEDB_VERSION=2026.5
+ARG TIMEZONEDB_SHA256=affcad3175b7d2d3dde359ca2737addc8c8c95de355c2c73a2bab69bbbc2e012
 
 ENV GOPATH=/opt/app-root/go \
     SBT_VERSION=$SBT_VERSION \
     MAVEN_VERSION=$MAVEN_VERSION \
     GRADLE_VERSION=$GRADLE_VERSION \
     GRADLE_OPTS="-Dorg.gradle.daemon=false" \
-    MAVEN_HOME="/opt/maven/${MAVEN_VERSION}" \
-    GRADLE_HOME="/opt/gradle/${GRADLE_VERSION}" \
-    SBT_HOME="/opt/sbt/${SBT_VERSION}" \
-    PYTHON_CMD=python3 \
+    # Java comes from the java-21-openjdk-headless package, not sdkman
+    JAVA_HOME="/usr/lib/jvm/java-21-openjdk" \
+    MAVEN_HOME="/opt/.sdkman/candidates/maven/${MAVEN_VERSION}" \
+    GRADLE_HOME="/opt/.sdkman/candidates/gradle/${GRADLE_VERSION}" \
+    SBT_HOME="/opt/.sdkman/candidates/sbt/${SBT_VERSION}" \
+    PYTHON_VERSION=3.12 \
+    PYTHON_CMD=/usr/bin/python3.12 \
     PYTHONUNBUFFERED=1 \
     PYTHONIOENCODING="utf-8" \
     COMPOSER_ALLOW_SUPERUSER=1 \
-    ANDROID_HOME=/opt/android-sdk-linux
-ENV PATH=${PATH}:${JAVA_HOME}/bin:${MAVEN_HOME}/bin:${GRADLE_HOME}/bin:${SBT_HOME}/bin:${GOPATH}/bin:/usr/local/go/bin:/usr/local/bin/:/root/.local/bin:${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/tools:${ANDROID_HOME}/tools/bin:${ANDROID_HOME}/platform-tools:$HOME/.cargo/bin:
+    CDXGEN_IN_CONTAINER=true \
+    SDKMAN_DIR=/opt/.sdkman \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    SDKMAN_CANDIDATES_DIR=/opt/.sdkman/candidates \
+    PYTHONPATH=/opt/pypi \
+    CARGO_HOME=/opt/.cargo \
+    RUSTUP_HOME=/opt/.rustup
+ENV PATH=${PATH}:${JAVA_HOME}/bin:${MAVEN_HOME}/bin:${GRADLE_HOME}/bin:${SBT_HOME}/bin:${GOPATH}/bin:/usr/local/go/bin:/usr/local/bin/:/opt/.cargo/bin:${PYTHONPATH}/bin
 
 RUN set -e; \
     ARCH_NAME="$(rpm --eval '%{_arch}')"; \
     url=; \
     case "${ARCH_NAME##*-}" in \
         'x86_64') \
+            NODE_ARCH='x64'; \
             OS_ARCH_SUFFIX=''; \
             GOBIN_VERSION='amd64'; \
             ;; \
         'aarch64') \
+            NODE_ARCH='arm64'; \
             OS_ARCH_SUFFIX='-aarch64'; \
             GOBIN_VERSION='arm64'; \
             ;; \
         'ppc64le') \
+            NODE_ARCH='ppc64le'; \
             OS_ARCH_SUFFIX='-ppc64le'; \
             GOBIN_VERSION='ppc64le'; \
             ;; \
         *) echo >&2 "error: unsupported architecture: '$ARCH_NAME'"; exit 1 ;; \
     esac; \
-    echo -e "[nodejs]\nname=nodejs\nstream=20\nprofiles=\nstate=enabled\n" > /etc/dnf/modules.d/nodejs.module \
-    && microdnf module enable php ruby -y \
-    && microdnf install -y php php-curl php-zip php-bcmath php-json php-pear php-mbstring php-devel make gcc git-core \
-        python3.11 python3.11-devel python3.11-pip ruby ruby-devel java-21-openjdk-headless \
-        pcre2 which tar gzip zip unzip sudo nodejs ncurses sqlite-devel \
-    && alternatives --install /usr/bin/python3 python /usr/bin/python3.11 1 \
-    && python3 --version \
+    microdnf install --nodocs -y php php-curl php-zip php-bcmath php-json php-pear php-mbstring php-devel make gcc libatomic git-core \
+        python${PYTHON_VERSION} python${PYTHON_VERSION}-devel python${PYTHON_VERSION}-pip ruby ruby-devel java-21-openjdk-headless \
+        pcre2 which tar xz gzip zip unzip bzip2 sudo ncurses gnupg2 \
+    && NODE_TARBALL="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
+    && curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_TARBALL}" \
+    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" | grep " ${NODE_TARBALL}\$" | sha256sum -c - \
+    && tar -xJf "${NODE_TARBALL}" -C /usr/local --strip-components=1 --no-same-owner --exclude='*.md' --exclude=LICENSE \
+    && rm "${NODE_TARBALL}" \
+    && node --version \
+    && alternatives --install /usr/bin/python3 python /usr/bin/python${PYTHON_VERSION} 10 \
+    && alternatives --install /usr/bin/python3 python3 /usr/bin/python${PYTHON_VERSION} 10 \
+    && python${PYTHON_VERSION} --version \
     && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-    && source "$HOME/.cargo/env" \
-    && python3 -m pip install --upgrade pip virtualenv \
-    && python3 -m pip install --user pipenv poetry \
+    && source "/opt/.cargo/env" \
+    && cargo --version \
+    && rustc --version \
+    && python${PYTHON_VERSION} -m pip install --no-cache-dir --upgrade pip virtualenv \
+    && python${PYTHON_VERSION} -m pip install --no-cache-dir --upgrade pipenv poetry uv --target /opt/pypi \
     && curl -s "https://get.sdkman.io" | bash \
-    && source "$HOME/.sdkman/bin/sdkman-init.sh" \
-    && echo -e "sdkman_auto_answer=true\nsdkman_selfupdate_feature=false\nsdkman_auto_env=true" >> $HOME/.sdkman/etc/config \
-    && sdk install maven $MAVEN_VERSION \
-    && sdk install gradle $GRADLE_VERSION \
-    && sdk install sbt $SBT_VERSION \
-    && sdk offline enable \
-    && mv /root/.sdkman/candidates/* /opt/ \
-    && rm -rf /root/.sdkman \
+    && echo -e "sdkman_auto_answer=true\nsdkman_selfupdate_feature=false\nsdkman_auto_env=true" >> /opt/.sdkman/etc/config \
+    && source "/opt/.sdkman/bin/sdkman-init.sh" \
+    && sdk install maven $MAVEN_VERSION /opt/.sdkman/candidates/maven \
+    && sdk install gradle $GRADLE_VERSION /opt/.sdkman/candidates/gradle \
+    && sdk install sbt $SBT_VERSION /opt/.sdkman/candidates/sbt \
     && microdnf install -y epel-release \
-    && mkdir -p ${ANDROID_HOME}/cmdline-tools \
-    && curl -L https://dl.google.com/android/repository/commandlinetools-linux-9477386_latest.zip -o ${ANDROID_HOME}/cmdline-tools/android_tools.zip \
-    && unzip ${ANDROID_HOME}/cmdline-tools/android_tools.zip -d ${ANDROID_HOME}/cmdline-tools/ \
-    && rm ${ANDROID_HOME}/cmdline-tools/android_tools.zip \
-    && mv ${ANDROID_HOME}/cmdline-tools/cmdline-tools ${ANDROID_HOME}/cmdline-tools/latest \
-    && yes | /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager --licenses --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'platform-tools' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'platforms;android-33' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'build-tools;33.0.0' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'extras;google;m2repository' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'extras;android;m2repository' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'extras;google;google_play_services' --sdk_root=/opt/android-sdk-linux \
     && curl -LO "https://dl.google.com/go/go${GO_VERSION}.linux-${GOBIN_VERSION}.tar.gz" \
     && tar -C /usr/local -xzf go${GO_VERSION}.linux-${GOBIN_VERSION}.tar.gz \
     && rm go${GO_VERSION}.linux-${GOBIN_VERSION}.tar.gz \
+    && go telemetry off \
     && curl -LO "https://raw.githubusercontent.com/technomancy/leiningen/stable/bin/lein" \
     && chmod +x lein \
     && mv lein /usr/local/bin/ \
     && /usr/local/bin/lein \
     && curl -L -O https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh \
     && chmod +x linux-install.sh \
-    && sudo ./linux-install.sh \
+    && ./linux-install.sh && rm linux-install.sh \
     && useradd -ms /bin/bash cyclonedx \
-    && npm install --unsafe-perm -g @microsoft/rush --omit=dev \
-    && pecl channel-update pecl.php.net \
-    && pecl install timezonedb \
+    && npm install -g corepack \
+    && npm install -g @microsoft/rush --omit=dev \
+    && curl -fsSLo /tmp/timezonedb.tgz "https://pecl.php.net/get/timezonedb-${TIMEZONEDB_VERSION}.tgz" \
+    && echo "${TIMEZONEDB_SHA256}  /tmp/timezonedb.tgz" | sha256sum -c - \
+    && pecl install /tmp/timezonedb.tgz \
+    && rm /tmp/timezonedb.tgz \
     && echo 'extension=timezonedb.so' >> /etc/php.ini \
     && php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');" && php composer-setup.php \
-    && mv composer.phar /usr/local/bin/composer
+    && mv composer.phar /usr/local/bin/composer \
+    && gem install bundler cocoapods \
+    && gem --version \
+    && bundler --version
 COPY . /opt/cdxgen
-RUN cd /opt/cdxgen && npm install --omit=dev \
+RUN cd /opt/cdxgen && corepack enable && corepack pnpm install:prod && corepack pnpm cache delete && rm -f /opt/cdxgen/pnpm-workspace.yaml \
     && chown -R cyclonedx:cyclonedx /opt/cdxgen \
     && chmod a-w -R /opt \
     && rm -rf /root/.cache /var/cache/yum /root/.cargo \
     && microdnf clean all
-
+WORKDIR /app
 ENTRYPOINT ["node", "/opt/cdxgen/bin/cdxgen.js"]

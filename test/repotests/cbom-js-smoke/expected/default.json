@@ -1,0 +1,404 @@
+{
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "bom-ref": "cryptographic-asset:AES-256-GCM:",
+      "cryptoProperties": {
+        "algorithmProperties": {
+          "algorithmFamily": "AES",
+          "cryptoFunctions": [
+            "encrypt"
+          ],
+          "mode": "gcm",
+          "nistQuantumSecurityLevel": 5,
+          "primitive": "ae"
+        },
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.1.46"
+      },
+      "description": "NIST Algorithm",
+      "evidence": {
+        "identity": [
+          {
+            "concludedValue": "AES-256-GCM",
+            "confidence": 1,
+            "field": "name",
+            "methods": [
+              {
+                "confidence": 1,
+                "technique": "source-code-analysis",
+                "value": "src/crypto.js#16"
+              }
+            ]
+          }
+        ],
+        "occurrences": [
+          {
+            "additionalContext": "primitive=ae",
+            "line": 16,
+            "location": "src/crypto.js",
+            "symbol": "node:crypto.createCipheriv"
+          }
+        ]
+      },
+      "name": "AES-256-GCM",
+      "properties": [
+        {
+          "name": "cdx:crypto:primitive",
+          "value": "ae"
+        },
+        {
+          "name": "cdx:crypto:sourceLocation",
+          "value": "src/crypto.js:16:15"
+        },
+        {
+          "name": "cdx:crypto:sourceType",
+          "value": "js-ast:node:crypto.createCipheriv"
+        },
+        {
+          "name": "internal:SrcFile",
+          "value": "$ROOT/src/crypto.js"
+        }
+      ],
+      "type": "cryptographic-asset"
+    },
+    {
+      "bom-ref": "cryptographic-asset:HMAC-SHA-256:",
+      "cryptoProperties": {
+        "algorithmProperties": {
+          "algorithmFamily": "HMAC",
+          "cryptoFunctions": [
+            "tag"
+          ],
+          "primitive": "mac"
+        },
+        "assetType": "algorithm",
+        "oid": "1.2.840.113549.2.9"
+      },
+      "description": "HMAC-SHA-256 message authentication scheme",
+      "evidence": {
+        "identity": [
+          {
+            "concludedValue": "HMAC-SHA-256",
+            "confidence": 1,
+            "field": "name",
+            "methods": [
+              {
+                "confidence": 1,
+                "technique": "source-code-analysis",
+                "value": "src/crypto.js#4"
+              }
+            ]
+          }
+        ],
+        "occurrences": [
+          {
+            "additionalContext": "primitive=mac",
+            "line": 4,
+            "location": "src/crypto.js",
+            "symbol": "node:crypto.createHmac"
+          }
+        ]
+      },
+      "name": "HMAC-SHA-256",
+      "properties": [
+        {
+          "name": "cdx:crypto:primitive",
+          "value": "mac"
+        },
+        {
+          "name": "cdx:crypto:sourceLocation",
+          "value": "src/crypto.js:4:9"
+        },
+        {
+          "name": "cdx:crypto:sourceType",
+          "value": "js-ast:node:crypto.createHmac"
+        },
+        {
+          "name": "internal:SrcFile",
+          "value": "$ROOT/src/crypto.js"
+        }
+      ],
+      "type": "cryptographic-asset"
+    },
+    {
+      "bom-ref": "cryptographic-asset:PBKDF2:",
+      "cryptoProperties": {
+        "algorithmProperties": {
+          "algorithmFamily": "PBKDF2",
+          "cryptoFunctions": [
+            "keyderive"
+          ],
+          "primitive": "kdf"
+        },
+        "assetType": "algorithm",
+        "oid": "1.2.840.113549.1.5.12"
+      },
+      "description": "PBKDF2 key derivation algorithm",
+      "evidence": {
+        "identity": [
+          {
+            "concludedValue": "PBKDF2",
+            "confidence": 1,
+            "field": "name",
+            "methods": [
+              {
+                "confidence": 1,
+                "technique": "source-code-analysis",
+                "value": "src/crypto.js#12"
+              }
+            ]
+          }
+        ],
+        "occurrences": [
+          {
+            "additionalContext": "primitive=kdf",
+            "line": 12,
+            "location": "src/crypto.js",
+            "symbol": "node:crypto.pbkdf2Sync"
+          }
+        ]
+      },
+      "name": "PBKDF2",
+      "properties": [
+        {
+          "name": "cdx:crypto:primitive",
+          "value": "kdf"
+        },
+        {
+          "name": "cdx:crypto:sourceLocation",
+          "value": "src/crypto.js:12:9"
+        },
+        {
+          "name": "cdx:crypto:sourceType",
+          "value": "js-ast:node:crypto.pbkdf2Sync"
+        },
+        {
+          "name": "internal:SrcFile",
+          "value": "$ROOT/src/crypto.js"
+        }
+      ],
+      "type": "cryptographic-asset"
+    },
+    {
+      "bom-ref": "cryptographic-asset:SHA-256:",
+      "cryptoProperties": {
+        "algorithmProperties": {
+          "algorithmFamily": "SHA-2",
+          "nistQuantumSecurityLevel": 2,
+          "primitive": "hash"
+        },
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.2.1"
+      },
+      "description": "NIST Algorithm",
+      "evidence": {
+        "identity": [
+          {
+            "concludedValue": "SHA-256",
+            "confidence": 1,
+            "field": "name",
+            "methods": [
+              {
+                "confidence": 1,
+                "technique": "source-code-analysis",
+                "value": "src/crypto.js#4"
+              },
+              {
+                "confidence": 1,
+                "technique": "source-code-analysis",
+                "value": "src/crypto.js#12"
+              }
+            ]
+          }
+        ],
+        "occurrences": [
+          {
+            "additionalContext": "primitive=hash",
+            "line": 4,
+            "location": "src/crypto.js",
+            "symbol": "node:crypto.createHmac:hash"
+          },
+          {
+            "additionalContext": "primitive=hash",
+            "line": 12,
+            "location": "src/crypto.js",
+            "symbol": "node:crypto.pbkdf2Sync:hash"
+          }
+        ]
+      },
+      "name": "SHA-256",
+      "properties": [
+        {
+          "name": "cdx:crypto:primitive",
+          "value": "hash"
+        },
+        {
+          "name": "cdx:crypto:sourceLocation",
+          "value": "src/crypto.js:12:9"
+        },
+        {
+          "name": "cdx:crypto:sourceLocation",
+          "value": "src/crypto.js:4:9"
+        },
+        {
+          "name": "cdx:crypto:sourceType",
+          "value": "js-ast:node:crypto.createHmac:hash"
+        },
+        {
+          "name": "cdx:crypto:sourceType",
+          "value": "js-ast:node:crypto.pbkdf2Sync:hash"
+        },
+        {
+          "name": "internal:SrcFile",
+          "value": "$ROOT/src/crypto.js"
+        }
+      ],
+      "type": "cryptographic-asset"
+    },
+    {
+      "bom-ref": "cryptographic-asset:SHA-512:",
+      "cryptoProperties": {
+        "algorithmProperties": {
+          "algorithmFamily": "SHA-2",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "nistQuantumSecurityLevel": 5,
+          "primitive": "hash"
+        },
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.2.3"
+      },
+      "description": "NIST Algorithm",
+      "evidence": {
+        "identity": [
+          {
+            "concludedValue": "SHA-512",
+            "confidence": 1,
+            "field": "name",
+            "methods": [
+              {
+                "confidence": 1,
+                "technique": "source-code-analysis",
+                "value": "src/crypto.js#8"
+              }
+            ]
+          }
+        ],
+        "occurrences": [
+          {
+            "additionalContext": "primitive=hash",
+            "line": 8,
+            "location": "src/crypto.js",
+            "symbol": "node:crypto.createHash"
+          }
+        ]
+      },
+      "name": "SHA-512",
+      "properties": [
+        {
+          "name": "cdx:crypto:primitive",
+          "value": "hash"
+        },
+        {
+          "name": "cdx:crypto:sourceLocation",
+          "value": "src/crypto.js:8:9"
+        },
+        {
+          "name": "cdx:crypto:sourceType",
+          "value": "js-ast:node:crypto.createHash"
+        },
+        {
+          "name": "internal:SrcFile",
+          "value": "$ROOT/src/crypto.js"
+        }
+      ],
+      "type": "cryptographic-asset"
+    },
+    {
+      "bom-ref": "cryptographic-asset:secret-key@src/crypto.js:4:9:",
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "relatedCryptographicAssets": [
+            {
+              "ref": "crypto/algorithm/HMAC-SHA-256@1.2.840.113549.2.9",
+              "type": "algorithm"
+            }
+          ],
+          "type": "secret-key"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "line": 4,
+            "location": "src/crypto.js",
+            "symbol": "node:crypto.createHmac"
+          }
+        ]
+      },
+      "name": "secret-key@src/crypto.js:4:9",
+      "properties": [
+        {
+          "name": "cdx:crypto:keyOrigin",
+          "value": "parameter"
+        },
+        {
+          "name": "cdx:crypto:keyOriginLocation",
+          "value": "src/crypto.js:4:30"
+        },
+        {
+          "name": "cdx:crypto:keyScope",
+          "value": "call"
+        },
+        {
+          "name": "cdx:crypto:sourceLocation",
+          "value": "src/crypto.js:4:9"
+        },
+        {
+          "name": "cdx:crypto:sourceType",
+          "value": "js-ast:node:crypto.createHmac"
+        },
+        {
+          "name": "internal:SrcFile",
+          "value": "$ROOT/src/crypto.js"
+        }
+      ],
+      "type": "cryptographic-asset"
+    }
+  ],
+  "dependencies": [],
+  "metadata": {
+    "authors": [],
+    "lifecycles": [
+      {
+        "phase": "pre-build"
+      }
+    ],
+    "timestamp": "1970-01-01T00:00:00.000Z",
+    "tools": {
+      "components": [
+        {
+          "authors": [
+            {
+              "name": "OWASP Foundation"
+            }
+          ],
+          "bom-ref": "pkg:npm/%40cdxgen/cdxgen@0.0.0-normalized",
+          "group": "@cdxgen",
+          "name": "cdxgen",
+          "publisher": "OWASP Foundation",
+          "purl": "pkg:npm/%40cdxgen/cdxgen@0.0.0-normalized",
+          "type": "application",
+          "version": "0.0.0-normalized"
+        }
+      ]
+    }
+  },
+  "serialNumber": "urn:uuid:00000000-0000-0000-0000-000000000000",
+  "services": [],
+  "specVersion": "1.7",
+  "version": 1
+}

@@ -1,0 +1,68 @@
+name: Biome
+
+# lint and boundaries are required status checks on master, so this workflow
+# must trigger on every pull request and on merge-group builds; a paths
+# filter here would leave pull requests touching no code waiting forever
+# for a check that never reports.
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches:
+      - master
+      - release/*
+    paths:
+      - '.github/workflows/lint.yml'
+      - '**.cjs'
+      - '**.js'
+      - '**.json'
+      - '!contrib/**'
+      - '!data/**'
+      - '!test/**'
+  workflow_dispatch:
+
+# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token
+permissions: {}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check Linting
+        run: |
+          pnpm install --config.strict-dep-builds=true
+          pnpm run lint:check
+        env:
+          CI: true
+      - name: Test the fast lane classifier
+        run: node --test .github/scripts/docs-only.test.mjs
+
+  boundaries:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check workspace boundaries
+        run: |
+          pnpm install --config.strict-dep-builds=true
+          pnpm run check:boundaries
+          pnpm run check:validators
+          pnpm run check:agent-plugin
+        env:
+          CI: true

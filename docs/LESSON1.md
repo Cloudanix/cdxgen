@@ -9,9 +9,9 @@ In this lesson, we will learn about generating an SBOM with reachable evidence f
 Ensure the following tools are installed.
 
 ```
-Java >= 21
+Java >= 21 (to build dependency-track itself)
 Maven
-Node.js > 18
+Node.js >= 24
 ```
 
 ## Getting started
@@ -19,7 +19,7 @@ Node.js > 18
 Install cdxgen
 
 ```shell
-sudo npm install -g @cyclonedx/cdxgen
+sudo npm install -g @cdxgen/cdxgen
 ```
 
 Clone and compile dependency track

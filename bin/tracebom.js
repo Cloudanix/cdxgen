@@ -1,0 +1,379 @@
+#!/usr/bin/env node
+import { basename, resolve } from "node:path";
+import process from "node:process";
+
+import yargs from "yargs";
+import { hideBin } from "yargs/helpers";
+
+import { validateSpecVersion } from "../lib/cli/cliOptions.js";
+import { createDynamicBom } from "../lib/cli/index.js";
+import { installConsoleShim, restoreConsole } from "../lib/core/ui.js";
+import {
+  DEBUG_MODE,
+  retrieveCdxgenVersion,
+  safeWriteSync,
+} from "../lib/ecosystems/utils.js";
+import {
+  DEFAULT_CDX_SPEC_VERSION,
+  isCycloneDx20SpecVersion,
+} from "../lib/inventory/bomUtils.js";
+import { renderCycloneDx20 } from "../lib/inventory/cyclonedx20.js";
+import { hardwareRenderContext } from "../lib/inventory/hbomLoader.js";
+import { applySpecVersionCompatibility } from "../lib/stages/postgen/specVersionCompat.js";
+
+const _yargs = yargs(hideBin(process.argv));
+
+const args = _yargs
+  .parserConfiguration({
+    "boolean-negation": true,
+    "greedy-arrays": false,
+    "parse-numbers": true,
+    "short-option-groups": false,
+  })
+  .option("cmd", {
+    description:
+      "Command to execute and trace for dynamic library SBOM generation.",
+    type: "string",
+  })
+  .option("working-dir", {
+    alias: "d",
+    description: "Working directory for the traced process.",
+    type: "string",
+  })
+  .option("output", {
+    alias: "o",
+    description: "Output SBOM file path.",
+    default: "bom.json",
+    type: "string",
+  })
+  .option("spec-version", {
+    description: "CycloneDX specification version.",
+    default: DEFAULT_CDX_SPEC_VERSION,
+    type: "number",
+  })
+  .option("project-name", {
+    description: "Override component name.",
+    type: "string",
+  })
+  .option("project-version", {
+    description: "Override component version.",
+    type: "string",
+  })
+  .option("read-paths", {
+    description: "Comma-separated extra filesystem read paths for the sandbox.",
+    type: "string",
+  })
+  .option("write-paths", {
+    description:
+      "Comma-separated sandbox write paths (overrides default of OS tmpdir).",
+    type: "string",
+  })
+  .option("max-memory", {
+    description: "Max memory MB for sandbox.",
+    default: 512,
+    type: "number",
+  })
+  .option("max-processes", {
+    description: "Max process count for sandbox.",
+    default: 64,
+    type: "number",
+  })
+  .option("timeout", {
+    description: "Trace timeout in milliseconds.",
+    default: 60000,
+    type: "number",
+  })
+  .option("disable-network", {
+    description:
+      "Disable network inside sandbox. Automatically disabled when --trace-http-urls or --proxy-egress is set.",
+    default: true,
+    type: "boolean",
+  })
+  .option("trace-http-urls", {
+    description:
+      "Enable eBPF-based HTTP URL tracing (Linux only, kernel >= 5.8). Requires CAP_BPF.",
+    default: false,
+    type: "boolean",
+  })
+  .option("trace-period", {
+    description:
+      "Stop tracing after N seconds (for long-running or persistent commands).",
+    type: "number",
+  })
+  .option("max-cpu", {
+    description:
+      "Max CPU cores as fractional number (e.g. 0.5 for half a core).",
+    type: "number",
+  })
+  .option("allow-envs", {
+    description:
+      "Comma-separated list of host environment variables allowed to pass through the sandbox.",
+    type: "string",
+  })
+  .option("allow-hidden", {
+    description: "Allow reading and writing to hidden files and directories.",
+    default: true,
+    type: "boolean",
+  })
+  .option("allow-listen", {
+    description:
+      "Comma-separated IP addresses or ip:port strings to allow the sandboxed process to bind/listen to.",
+    type: "string",
+  })
+  .option("crypto-probe-mode", {
+    description:
+      "Crypto probe mode controlling tracing depth: tls-only (default) or operations (digest, encrypt, sign).",
+    default: "tls-only",
+    type: "string",
+  })
+  .option("diff", {
+    description:
+      "Enable filesystem mutation diffing (tracks created/modified/deleted files).",
+    default: false,
+    type: "boolean",
+  })
+  .option("strict", {
+    description: "Treat sandbox setup warnings as hard errors.",
+    default: false,
+    type: "boolean",
+  })
+  .option("allow-host", {
+    description:
+      "Comma-separated hostnames to allow network access to (when network is enabled).",
+    type: "string",
+  })
+  .option("allow-port", {
+    description: "Comma-separated TCP ports to allow network access to.",
+    type: "string",
+  })
+  .option("allow-url", {
+    description:
+      "Comma-separated URL allow rules for fine-grained HTTP access control (Linux only, requires --trace-http-urls).",
+    type: "string",
+  })
+  .option("block-fork", {
+    description: "Prevent the traced process from forking new processes.",
+    default: false,
+    type: "boolean",
+  })
+  .option("trace-exec", {
+    description: "Log every child process spawned by the traced command.",
+    default: false,
+    type: "boolean",
+  })
+  .option("allow-exec", {
+    description:
+      "Comma-separated list of executables the traced command is allowed to run.",
+    type: "string",
+  })
+  .option("block-exec", {
+    description: "Comma-separated list of executables to block from running.",
+    type: "string",
+  })
+  .option("trace-crypto", {
+    description:
+      "Trace cryptographic libraries and TLS parameters: eBPF on Linux, crypto DLLs on Windows (elevated prompt), and TLS handshakes through --proxy-egress on every platform.",
+    default: true,
+    type: "boolean",
+  })
+  .option("proxy-egress", {
+    description:
+      "Route all outbound traffic through safer-exec's hostname-pinning egress proxy. Only --allow-host (and --allow-url) hosts are reachable; allowed and denied targets are recorded as services. Enables the network.",
+    default: false,
+    type: "boolean",
+  })
+  .option("allow-loopback", {
+    description: "Allow the traced process to connect to loopback addresses.",
+    default: false,
+    type: "boolean",
+  })
+  .option("sandbox-dry-run", {
+    description:
+      "Deny every filesystem write and network connection and record the attempted operations as counts in the BOM metadata.",
+    default: false,
+    type: "boolean",
+  })
+  .option("policy", {
+    description:
+      "Apply a named safer-exec ecosystem policy (for example npm, pnpm, pypi, uv, maven, cargo, gomod, nuget) before the other sandbox options.",
+    type: "string",
+  })
+  .option("policy-file", {
+    description: "Apply a safer-exec JSON policy file.",
+    type: "string",
+  })
+  .option("block-interpreters", {
+    description:
+      "Block interpreters that carry sandbox or task-port exemptions (macOS only).",
+    default: false,
+    type: "boolean",
+  })
+  .option("deny-persistence-writes", {
+    description:
+      "Deny writes to auto-execution and persistence locations such as LaunchAgents, shell rc files and cron directories. Paths in --write-paths stay writable.",
+    default: false,
+    type: "boolean",
+  })
+  .option("private-tmp", {
+    description:
+      "Give the traced process private /tmp and /var/tmp mounts (Linux only).",
+    default: false,
+    type: "boolean",
+  })
+  .option("protect-home", {
+    description: "Isolate $HOME inside the sandbox (Linux only).",
+    choices: ["off", "read-only", "tmpfs"],
+    default: "off",
+    type: "string",
+  })
+  .option("print", {
+    description: "Print BOM to stdout.",
+    default: false,
+    type: "boolean",
+  })
+  .check((argv) => {
+    const specVersionError = validateSpecVersion(
+      argv.specVersion,
+      basename(process.argv[1] || "tracebom").replace(
+        /\.(?:[cm]?js|exe)$/u,
+        "",
+      ),
+    );
+    if (specVersionError) {
+      throw new Error(specVersionError);
+    }
+    return true;
+  })
+  .scriptName(
+    basename(process.argv[1] || "tracebom").replace(/\.(?:[cm]?js|exe)$/u, ""),
+  )
+  .version(retrieveCdxgenVersion())
+  .alias("v", "version")
+  .help(false)
+  .option("help", {
+    alias: "h",
+    description: "Show help",
+    type: "boolean",
+  })
+  .wrap(Math.min(120, yargs().terminalWidth())).argv;
+
+// stdout carries the payload and nothing else; every diagnostic goes to the
+// live region's stream. Without the shim a `--print`/`--json` document shares
+// stdout with progress messages and cannot be piped into a parser.
+installConsoleShim();
+process.once("exit", restoreConsole);
+
+if (args.help) {
+  console.log(`${retrieveCdxgenVersion()}\n`);
+  _yargs.showHelp();
+  process.exit(0);
+}
+
+const workingDir = args.workingDir || process.cwd();
+
+const options = {
+  traceCmd: args.cmd,
+  traceWorkingDir: workingDir,
+  specVersion: args.specVersion,
+  projectName: args.projectName,
+  projectVersion: args.projectVersion,
+  traceReadPaths: args.readPaths
+    ? args.readPaths.split(",").filter(Boolean)
+    : [],
+  traceWritePaths: args.writePaths
+    ? args.writePaths.split(",").filter(Boolean)
+    : [],
+  traceMaxMemoryMB: args.maxMemory,
+  traceMaxProcesses: args.maxProcesses,
+  traceTimeoutMs: args.timeout,
+  traceDisableNetwork:
+    args.traceHttpUrls || args.proxyEgress
+      ? false
+      : (args.disableNetwork ?? true),
+  traceHTTPURLs: args.traceHttpUrls ?? false,
+  tracePeriod: args.tracePeriod,
+  traceMaxCPUCores: args.maxCpu,
+  traceAllowEnvs: args.allowEnvs
+    ? args.allowEnvs.split(",").filter(Boolean)
+    : [],
+  traceAllowHidden: args.allowHidden ?? true,
+  traceAllowListen: args.allowListen
+    ? args.allowListen.split(",").filter(Boolean)
+    : [],
+  traceCryptoProbeMode: args.cryptoProbeMode || "tls-only",
+  traceEnableDiff: args.diff ?? false,
+  traceStrict: args.strict ?? false,
+  traceAllowHosts: args.allowHost
+    ? args.allowHost.split(",").filter(Boolean)
+    : [],
+  traceAllowPorts: args.allowPort
+    ? args.allowPort
+        .split(",")
+        .map(Number)
+        .filter((n) => !Number.isNaN(n))
+    : [],
+  traceAllowUrls: args.allowUrl ? args.allowUrl.split(",").filter(Boolean) : [],
+  traceBlockFork: args.blockFork ?? false,
+  traceTraceExec: args.traceExec ?? false,
+  traceAllowExec: args.allowExec
+    ? args.allowExec.split(",").filter(Boolean)
+    : [],
+  traceBlockExec: args.blockExec
+    ? args.blockExec.split(",").filter(Boolean)
+    : [],
+  traceCrypto: args.traceCrypto ?? true,
+  traceProxyEgress: args.proxyEgress ?? false,
+  traceAllowLoopback: args.allowLoopback ?? false,
+  traceDryRun: args.sandboxDryRun ?? false,
+  tracePolicy: args.policy,
+  tracePolicyFile: args.policyFile ? resolve(args.policyFile) : undefined,
+  traceBlockInterpreters: args.blockInterpreters ?? false,
+  traceDenyPersistenceWrites: args.denyPersistenceWrites ?? false,
+  tracePrivateTmp: args.privateTmp ?? false,
+  traceProtectHome: args.protectHome,
+  cbom: undefined,
+  projectType: ["dynamic"],
+  output: resolve(args.output),
+};
+
+(async () => {
+  const { bomJson } = await createDynamicBom(workingDir, options);
+
+  if (!bomJson) {
+    console.error("Dynamic SBOM generation failed: no output was produced.");
+    process.exit(1);
+  }
+  // tracebom skips postProcess, so the downgrade to an older --spec-version
+  // (for example dropping the 1.7 algorithmFamily of traced crypto) runs here,
+  // and a 2.0 target renders the document with the postgen renderer.
+  applySpecVersionCompatibility(bomJson, options);
+  const serviceCount = bomJson?.services?.length || 0;
+  const componentCount = bomJson?.components?.length || 0;
+  const outputBomJson = isCycloneDx20SpecVersion(options.specVersion)
+    ? renderCycloneDx20(bomJson, await hardwareRenderContext(bomJson))
+    : bomJson;
+
+  const jsonPayload = JSON.stringify(
+    outputBomJson,
+    null,
+    DEBUG_MODE ? 2 : null,
+  );
+
+  if (args.print) {
+    // The document is the payload, so it bypasses the console shim.
+    process.stdout.write(`${jsonPayload}\n`);
+  }
+
+  safeWriteSync(options.output, jsonPayload);
+  const summaryParts = [
+    `SBOM written to ${options.output}`,
+    `${componentCount} component(s)`,
+  ];
+  if (serviceCount > 0) {
+    summaryParts.push(`${serviceCount} service(s)`);
+  }
+  console.log(summaryParts.join(", "));
+})().catch((error) => {
+  console.error(error.message || error);
+  process.exit(1);
+});

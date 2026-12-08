@@ -1,50 +1,84 @@
-FROM almalinux:9.3-minimal
+# syntax=docker/dockerfile:1
+# check=skip=SecretsUsedInArgOrEnv
+# The Swift signing key fingerprint is a public value published on swift.org,
+# not a secret, so the build check that rejects ARG and ENV names matching
+# SWIFT_SIGNING_KEY is skipped for this Dockerfile.
+FROM ghcr.io/cdxgen/cdxgen-ruby-builder:master
 
 LABEL maintainer="cyclonedx" \
       org.opencontainers.image.authors="Prabhu Subramanian <prabhu@appthreat.com>" \
-      org.opencontainers.image.source="https://github.com/cyclonedx/cdxgen" \
-      org.opencontainers.image.url="https://github.com/cyclonedx/cdxgen" \
-      org.opencontainers.image.version="9.10.x" \
+      org.opencontainers.image.source="https://github.com/cdxgen/cdxgen" \
+      org.opencontainers.image.url="https://github.com/cdxgen/cdxgen" \
+      org.opencontainers.image.version="latest" \
       org.opencontainers.image.vendor="cyclonedx" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.title="cdxgen" \
-      org.opencontainers.image.description="Container image for cyclonedx cdxgen SBOM generator" \
-      org.opencontainers.docker.cmd="docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t ghcr.io/cyclonedx/cdxgen-deno -r /app --server"
+      org.opencontainers.image.description="Container image for cdxgen SBOM generator" \
+      org.opencontainers.docker.cmd="docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t ghcr.io/cdxgen/cdxgen-deno -r /app --server"
 
-ARG SWIFT_SIGNING_KEY=A62AE125BBBFBB96A6E042EC925CC1CCED3D1561
+ARG SWIFT_SIGNING_KEY=52BB7E3DE28A71BE22EC05FFEF80A866B47A981F
 ARG SWIFT_PLATFORM=ubi9
-ARG SWIFT_BRANCH=swift-5.8-release
-ARG SWIFT_VERSION=swift-5.8-RELEASE
+ARG SWIFT_BRANCH=swift-6.4.3-release
+ARG SWIFT_VERSION=swift-6.4.3-RELEASE
 ARG SWIFT_WEBROOT=https://download.swift.org
-ARG JAVA_VERSION=21.0.1-graalce
-ARG SBT_VERSION=1.9.8
-ARG MAVEN_VERSION=3.9.6
-ARG GRADLE_VERSION=8.5
-ARG GO_VERSION=1.21.5
+ARG JAVA_VERSION=25.0.5.1+2-tem
+ARG SBT_VERSION=1.13.1
+# renovate: datasource=maven lookupName=org.apache.maven:maven
+ARG MAVEN_VERSION=3.10.2
+# renovate: datasource=gradle-version depName=gradle
+ARG GRADLE_VERSION=9.9.3
+# renovate: datasource=golang-version depName=golang
+ARG GO_VERSION=1.27.4
+ARG PYTHON_VERSION=3.12
+ARG RUBY_VERSION=4.0.10
+ARG SCALA_VERSION=3.10.1
+# pecl.php.net no longer answers the release lookup `pecl install timezonedb`
+# relies on (rest/r/timezonedb/allreleases2.xml is a 404), so the release
+# tarball is pinned by checksum and installed from a local file.
+ARG TIMEZONEDB_VERSION=2026.5
+ARG TIMEZONEDB_SHA256=affcad3175b7d2d3dde359ca2737addc8c8c95de355c2c73a2bab69bbbc2e012
 
 ENV GOPATH=/opt/app-root/go \
+    SOURCEKITTEN_CMD=/usr/local/bin/sourcekitten \
     JAVA_VERSION=$JAVA_VERSION \
     SBT_VERSION=$SBT_VERSION \
     MAVEN_VERSION=$MAVEN_VERSION \
     GRADLE_VERSION=$GRADLE_VERSION \
     GRADLE_OPTS="-Dorg.gradle.daemon=false" \
-    JAVA_HOME="/opt/java/${JAVA_VERSION}" \
-    MAVEN_HOME="/opt/maven/${MAVEN_VERSION}" \
-    GRADLE_HOME="/opt/gradle/${GRADLE_VERSION}" \
-    SBT_HOME="/opt/sbt/${SBT_VERSION}" \
-    PYTHON_CMD=python3 \
+    JAVA_HOME="/opt/.sdkman/candidates/java/${JAVA_VERSION}" \
+    MAVEN_HOME="/opt/.sdkman/candidates/maven/${MAVEN_VERSION}" \
+    GRADLE_HOME="/opt/.sdkman/candidates/gradle/${GRADLE_VERSION}" \
+    SBT_HOME="/opt/.sdkman/candidates/sbt/${SBT_VERSION}" \
+    SCALA_VERSION=$SCALA_VERSION \
+    SCALA_HOME="/opt/.sdkman/candidates/scala/${SCALA_VERSION}" \
+    PYTHON_VERSION=3.12 \
+    PYTHON_CMD=/usr/bin/python3.12 \
+    RUBY_VERSION=$RUBY_VERSION \
     PYTHONUNBUFFERED=1 \
     PYTHONIOENCODING="utf-8" \
     COMPOSER_ALLOW_SUPERUSER=1 \
-    ANDROID_HOME=/opt/android-sdk-linux \
-    GLOBAL_NODE_MODULES_PATH=/root/.cache/deno/npm/registry.npmjs.org \
-    CDXGEN_PLUGINS_DIR=/root/.cache/deno/npm/registry.npmjs.org/@cyclonedx/cdxgen-plugins-bin/1.2.0/plugins \
+    JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 --enable-native-access=ALL-UNNAMED -XX:+IgnoreUnrecognizedVMOptions -XX:-UseBASE64Intrinsics" \
+    GLOBAL_NODE_MODULES_PATH=/opt/.cache/deno/npm/registry.npmjs.org \
     SWIFT_SIGNING_KEY=$SWIFT_SIGNING_KEY \
     SWIFT_PLATFORM=$SWIFT_PLATFORM \
     SWIFT_BRANCH=$SWIFT_BRANCH \
     SWIFT_VERSION=$SWIFT_VERSION \
-    SWIFT_WEBROOT=$SWIFT_WEBROOT
-ENV PATH=${PATH}:${JAVA_HOME}/bin:${MAVEN_HOME}/bin:${GRADLE_HOME}/bin:${SBT_HOME}/bin:${GOPATH}/bin:/usr/local/go/bin:/usr/local/bin/:/root/.local/bin:${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/tools:${ANDROID_HOME}/tools/bin:${ANDROID_HOME}/platform-tools:/root/.deno/bin/:
+    SWIFT_WEBROOT=$SWIFT_WEBROOT \
+    LC_ALL=en_US.UTF-8 \
+    LANG=en_US.UTF-8 \
+    LANGUAGE=en_US.UTF-8 \
+    CDXGEN_IN_CONTAINER=true \
+    SDKMAN_DIR=/opt/.sdkman \
+    SDKMAN_CANDIDATES_DIR=/opt/.sdkman/candidates \
+    PYTHONPATH=/opt/pypi \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    RBENV_ROOT=/opt/.rbenv \
+    DENO_INSTALL=/opt/.deno \
+    DENO_INSTALL_ROOT=/opt/.deno \
+    DENO_DIR=/opt/.cache/deno \
+    CARGO_HOME=/opt/.cargo \
+    RUSTUP_HOME=/opt/.rustup
+ENV PATH=${PATH}:${JAVA_HOME}/bin:${MAVEN_HOME}/bin:${GRADLE_HOME}/bin:${SCALA_HOME}/bin:${SBT_HOME}/bin:${GOPATH}/bin:/usr/local/go/bin:/usr/local/bin/:/opt/.deno/bin:/opt/.cargo/bin:${PYTHONPATH}/bin:/opt/.rbenv/bin:/opt/.rbenv/versions/4.0.7/bin
 
 RUN set -e; \
     ARCH_NAME="$(rpm --eval '%{_arch}')"; \
@@ -59,27 +93,61 @@ RUN set -e; \
             GOBIN_VERSION='arm64'; \
             ;; \
         *) echo >&2 "error: unsupported architecture: '$ARCH_NAME'"; exit 1 ;; \
-    esac; \
-    microdnf module enable php ruby -y \
+    esac \
     && microdnf install -y php php-curl php-zip php-bcmath php-json php-pear php-mbstring php-devel make gcc git-core \
-        python3.11 python3.11-devel python3.11-pip ruby ruby-devel \
-        pcre2 which tar gzip zip unzip sudo ncurses sqlite-devel \
-    && alternatives --install /usr/bin/python3 python /usr/bin/python3.11 1 \
-    && python3 --version \
-    && python3 -m pip install --upgrade pip virtualenv \
-    && python3 -m pip install --user pipenv poetry \
+        python${PYTHON_VERSION} python${PYTHON_VERSION}-devel python${PYTHON_VERSION}-pip glibc-common glibc-all-langpacks \
+        openssl-devel libffi-devel libyaml zlib-devel \
+        pcre2 which tar gzip zip unzip bzip2 sudo ncurses ncurses-devel gnupg2 jq dotnet-sdk-10.0 \
+    && ruby --version \
+    && which ruby \
+    && alternatives --install /usr/bin/python3 python /usr/bin/python${PYTHON_VERSION} 10 \
+    && alternatives --install /usr/bin/python3 python3 /usr/bin/python${PYTHON_VERSION} 10 \
     && curl -fsSL https://deno.land/x/install/install.sh | sh \
-    && deno install --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid --allow-write --allow-net -n cdxgen "npm:@cyclonedx/cdxgen/cdxgen" \
+    && ln -s /opt/.deno/bin/deno /usr/bin/node \
+    && deno install -g --node-modules-dir=auto --allow-read --allow-write --allow-run --allow-env --allow-sys --allow-net npm:node-gyp@12 \
+    && deno install -g --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,homedir --allow-write -n atom "npm:@appthreat/atom/atom" \
+    && deno install -g --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,homedir --allow-write -n astgen "npm:@appthreat/atom-parsetools/astgen" \
+    && deno install -g --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,homedir --allow-write -n phpastgen "npm:@appthreat/atom-parsetools/phpastgen" \
+    && deno install -g --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,homedir --allow-write -n rbastgen "npm:@appthreat/atom-parsetools/rbastgen" \
+    && deno install -g --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,homedir --allow-write -n scalasem "npm:@appthreat/atom-parsetools/scalasem" \
+    # atom ships a dispatcher plus per-platform optional sub-packages; assert
+    # the resolver finds the native payload rather than silently falling back to
+    # the jar kind. If deno does not install the libc-matched sub-package, add it
+    # explicitly, e.g. deno install -g -n atom-linux npm:@appthreat/atom-linux-amd64
+    && ATOM_DEBUG=1 atom --help 2>/tmp/atom-resolve.log \
+    && grep -q "\[atom\] check native.*-> true" /tmp/atom-resolve.log \
+    && rm -f /tmp/atom-resolve.log \
+    && astgen --version \
+    # atom-parsetools 2.0.0 writes the JavaScript and TypeScript type maps with
+    # its parsa Go binary, shipped as the optional @appthreat/parsa-<os>-<cpu>
+    # platform package that deno installs alongside. Type maps fall back to
+    # TypeScript 6 wherever the binary is missing, so assert it landed and that
+    # astgen actually used it.
+    && mkdir -p /tmp/astgen-smoke/src \
+    # astgen picks the JavaScript pipeline only when the scanned directory
+    # carries a package manifest, so the fixture ships a minimal package.json.
+    && printf '{"name":"astgen-smoke","version":"1.0.0"}\n' > /tmp/astgen-smoke/package.json \
+    && printf 'export function greet(name: string): string {\n  return `hello ${name}`;\n}\n' > /tmp/astgen-smoke/src/index.ts \
+    && astgen -i /tmp/astgen-smoke -o /tmp/astgen-smoke-out \
+    # The manifest stays in the build log, so a build that fails the
+    # assertion below can be diagnosed from the job output alone.
+    && cat /tmp/astgen-smoke-out/astgen_manifest.jsonl \
+    && grep -q '"engine":"native"' /tmp/astgen-smoke-out/astgen_manifest.jsonl \
+    && rm -rf /tmp/astgen-smoke /tmp/astgen-smoke-out \
+    && python${PYTHON_VERSION} --version \
+    && python${PYTHON_VERSION} -m pip install --no-cache-dir --upgrade setuptools wheel pip virtualenv \
+    && python${PYTHON_VERSION} -m pip install --no-cache-dir --upgrade pipenv poetry blint atom-tools uv --target /opt/pypi \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+    && cargo --version \
+    && rustc --version \
     && curl -s "https://get.sdkman.io" | bash \
-    && source "$HOME/.sdkman/bin/sdkman-init.sh" \
-    && echo -e "sdkman_auto_answer=true\nsdkman_selfupdate_feature=false\nsdkman_auto_env=true" >> $HOME/.sdkman/etc/config \
-    && sdk install java $JAVA_VERSION \
-    && sdk install maven $MAVEN_VERSION \
-    && sdk install gradle $GRADLE_VERSION \
-    && sdk install sbt $SBT_VERSION \
-    && sdk offline enable \
-    && mv /root/.sdkman/candidates/* /opt/ \
-    && rm -rf /root/.sdkman \
+    && echo -e "sdkman_auto_answer=true\nsdkman_selfupdate_feature=false\nsdkman_auto_env=true" >> /opt/.sdkman/etc/config \
+    && source "/opt/.sdkman/bin/sdkman-init.sh" \
+    && sdk install java $JAVA_VERSION /opt/.sdkman/candidates/java \
+    && sdk install maven $MAVEN_VERSION /opt/.sdkman/candidates/maven \
+    && sdk install gradle $GRADLE_VERSION /opt/.sdkman/candidates/gradle \
+    && sdk install scala $SCALA_VERSION /opt/.sdkman/candidates/scala \
+    && sdk install sbt $SBT_VERSION /opt/.sdkman/candidates/sbt \
     && SWIFT_WEBDIR="$SWIFT_WEBROOT/$SWIFT_BRANCH/$(echo $SWIFT_PLATFORM | tr -d .)$OS_ARCH_SUFFIX" \
     && SWIFT_BIN_URL="$SWIFT_WEBDIR/$SWIFT_VERSION/$SWIFT_VERSION-$SWIFT_PLATFORM$OS_ARCH_SUFFIX.tar.gz" \
     && SWIFT_SIG_URL="$SWIFT_BIN_URL.sig" \
@@ -94,36 +162,57 @@ RUN set -e; \
     && rm -rf "$GNUPGHOME" swift.tar.gz.sig swift.tar.gz \
     && swift --version \
     && microdnf install -y epel-release \
-    && mkdir -p ${ANDROID_HOME}/cmdline-tools \
-    && curl -L https://dl.google.com/android/repository/commandlinetools-linux-9477386_latest.zip -o ${ANDROID_HOME}/cmdline-tools/android_tools.zip \
-    && unzip ${ANDROID_HOME}/cmdline-tools/android_tools.zip -d ${ANDROID_HOME}/cmdline-tools/ \
-    && rm ${ANDROID_HOME}/cmdline-tools/android_tools.zip \
-    && mv ${ANDROID_HOME}/cmdline-tools/cmdline-tools ${ANDROID_HOME}/cmdline-tools/latest \
-    && yes | /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager --licenses --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'platform-tools' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'platforms;android-33' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'build-tools;33.0.0' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'extras;google;m2repository' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'extras;android;m2repository' --sdk_root=/opt/android-sdk-linux \
-    && /opt/android-sdk-linux/cmdline-tools/latest/bin/sdkmanager 'extras;google;google_play_services' --sdk_root=/opt/android-sdk-linux \
     && curl -LO "https://dl.google.com/go/go${GO_VERSION}.linux-${GOBIN_VERSION}.tar.gz" \
     && tar -C /usr/local -xzf go${GO_VERSION}.linux-${GOBIN_VERSION}.tar.gz \
     && rm go${GO_VERSION}.linux-${GOBIN_VERSION}.tar.gz \
+    && go telemetry off \
     && curl -LO "https://raw.githubusercontent.com/technomancy/leiningen/stable/bin/lein" \
     && chmod +x lein \
     && mv lein /usr/local/bin/ \
     && /usr/local/bin/lein \
     && curl -L -O https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh \
     && chmod +x linux-install.sh \
-    && sudo ./linux-install.sh \
+    && ./linux-install.sh && rm linux-install.sh \
+    && curl -L --output /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-${GOBIN_VERSION} \
+    && chmod +x /usr/local/bin/bazel \
+    && bazel --version \
     && useradd -ms /bin/bash cyclonedx \
-    && pecl channel-update pecl.php.net \
-    && pecl install timezonedb \
+    && curl -fsSLo /tmp/timezonedb.tgz "https://pecl.php.net/get/timezonedb-${TIMEZONEDB_VERSION}.tgz" \
+    && echo "${TIMEZONEDB_SHA256}  /tmp/timezonedb.tgz" | sha256sum -c - \
+    && pecl install /tmp/timezonedb.tgz \
+    && rm /tmp/timezonedb.tgz \
     && echo 'extension=timezonedb.so' >> /etc/php.ini \
     && php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');" && php composer-setup.php \
     && mv composer.phar /usr/local/bin/composer \
+    && gem install bundler cocoapods \
+    && gem --version \
+    && bundler --version \
     && chmod a-w -R /opt \
     && rm -rf /var/cache/yum \
     && microdnf clean all
+# sourcekitten for Swift evidence, built against this image's Swift toolchain:
+# Linux Swift has no stable ABI, so a prebuilt binary cannot load its SourceKit
+COPY ci/images/common/install-sourcekitten.sh /tmp/install-sourcekitten.sh
+RUN sh /tmp/install-sourcekitten.sh && rm /tmp/install-sourcekitten.sh
 
-ENTRYPOINT ["cdxgen"]
+# dosai for .NET evidence. This image ships the .NET 10 SDK while the
+# framework-dependent dosai in cdxgen-plugins-bin needs a .NET 11 runtime,
+# so it runs the self-contained -full build instead.
+ENV DOSAI_CMD=/opt/dosai/dosai
+COPY ci/images/common/install-dosai.sh /tmp/install-dosai.sh
+RUN sh /tmp/install-dosai.sh && rm /tmp/install-dosai.sh
+
+COPY . /opt/cdxgen
+RUN cd /opt/cdxgen \
+    && rm -f /opt/cdxgen/pnpm-workspace.yaml /opt/cdxgen/pnpm-lock.yaml \
+    # deno seeds its lockfile from pnpm-lock.yaml, which it cannot parse, and it
+    # has no production-only mode of its own.
+    && jq 'del(.devDependencies)' package.json > package.json.prod \
+    && mv package.json.prod package.json \
+    && deno install --node-modules-dir=auto --allow-scripts --entrypoint bin/cdxgen.js \
+    && chown -R cyclonedx:cyclonedx /opt/cdxgen \
+    && chmod a-w -R /opt \
+    && rm -rf /var/cache/yum \
+    && microdnf clean all
+WORKDIR /app
+ENTRYPOINT ["deno", "run", "--node-modules-dir=auto", "--allow-read", "--allow-env", "--allow-run", "--allow-sys", "--allow-write", "--allow-net", "/opt/cdxgen/bin/cdxgen.js"]

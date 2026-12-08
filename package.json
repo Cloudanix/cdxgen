@@ -1,10 +1,7 @@
 {
-  "name": "@cyclonedx/cdxgen",
-  "version": "9.10.2",
+  "name": "@cdxgen/cdxgen",
+  "version": "13.10.0",
   "description": "Creates CycloneDX Software Bill of Materials (SBOM) from source or container image",
-  "homepage": "http://github.com/cyclonedx/cdxgen",
-  "author": "Prabhu Subramanian <prabhu@appthreat.com>",
-  "license": "Apache-2.0",
   "keywords": [
     "sbom",
     "bom",
@@ -18,6 +15,16 @@
     "appsec",
     "scrm"
   ],
+  "homepage": "http://github.com/cdxgen/cdxgen",
+  "bugs": {
+    "url": "https://github.com/cdxgen/cdxgen/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cdxgen/cdxgen.git"
+  },
+  "license": "Apache-2.0",
+  "author": "Prabhu Subramanian <prabhu@appthreat.com>",
   "contributors": [
     {
       "name": "Erlend Oftedal"
@@ -26,90 +33,193 @@
       "name": "Steve Springett",
       "email": "steve.springett@owasp.org",
       "url": "https://about.me/stevespringett"
+    },
+    {
+      "name": "Prabhu Subramanian",
+      "url": "https://github.com/prabhu"
+    },
+    {
+      "name": "Adam Setch",
+      "url": "https://github.com/setchy"
+    },
+    {
+      "name": "Roland Asmann",
+      "url": "https://github.com/malice00"
     }
   ],
   "type": "module",
-  "exports": "./index.js",
+  "exports": {
+    ".": {
+      "import": "./lib/cli/index.js",
+      "types": "./types/lib/cli/index.d.ts",
+      "require": "./index.cjs"
+    },
+    "./evinser/*": {
+      "import": "./lib/evinser/*.js",
+      "types": "./types/lib/evinser/*.d.ts"
+    },
+    "./core/*": {
+      "import": "./lib/core/*.js",
+      "types": "./types/lib/core/*.d.ts"
+    },
+    "./ecosystems/*": {
+      "import": "./lib/ecosystems/*.js",
+      "types": "./types/lib/ecosystems/*.d.ts"
+    },
+    "./inventory/*": {
+      "import": "./lib/inventory/*.js",
+      "types": "./types/lib/inventory/*.d.ts"
+    },
+    "./helpers/*": {
+      "import": "./lib/helpers/*.js",
+      "types": "./types/lib/helpers/*.d.ts"
+    },
+    "./managers/*": {
+      "import": "./lib/managers/*.js",
+      "types": "./types/lib/managers/*.d.ts"
+    },
+    "./parsers/*": {
+      "import": "./lib/parsers/*.js",
+      "types": "./types/lib/parsers/*.d.ts"
+    },
+    "./stages/postgen/*": {
+      "import": "./lib/stages/postgen/*.js",
+      "types": "./types/lib/stages/postgen/*.d.ts"
+    },
+    "./stages/pregen/*": {
+      "import": "./lib/stages/pregen/*.js",
+      "types": "./types/lib/stages/pregen/*.d.ts"
+    }
+  },
+  "types": "./types/lib/cli/index.d.ts",
   "bin": {
+    "aibom": "bin/cdxgen.js",
+    "cbom": "bin/cdxgen.js",
+    "cdx-audit": "bin/audit.js",
+    "cdx-convert": "bin/convert.js",
+    "cdx-validate": "bin/validate.js",
+    "cdx-verify": "bin/verify.js",
+    "cdx-sign": "bin/sign.js",
     "cdxgen": "bin/cdxgen.js",
-    "obom": "bin/cdxgen.js",
+    "cdxgen-secure": "bin/cdxgen-secure.js",
     "cdxi": "bin/repl.js",
     "evinse": "bin/evinse.js",
-    "cdx-verify": "bin/verify.js"
-  },
-  "scripts": {
-    "docs": "docsify serve docs",
-    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --inject-globals false docker.test.js utils.test.js display.test.js postgen.test.js",
-    "watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --watch --inject-globals false",
-    "lint": "eslint *.js *.test.js bin/*.js",
-    "pretty": "prettier --write *.js data/*.json bin/*.js *.md docs/*.md data/*.md"
-  },
-  "engines": {
-    "node": ">=16"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/CycloneDX/cdxgen.git"
-  },
-  "bugs": {
-    "url": "https://github.com/cyclonedx/cdxgen/issues"
-  },
-  "dependencies": {
-    "@babel/parser": "^7.23.6",
-    "@babel/traverse": "^7.23.6",
-    "@npmcli/arborist": "7.2.2",
-    "@octokit/core": "^5.0.2",
-    "ajv": "^8.12.0",
-    "ajv-formats": "^2.1.1",
-    "cheerio": "^1.0.0-rc.12",
-    "edn-data": "1.1.1",
-    "find-up": "6.3.0",
-    "glob": "^10.3.10",
-    "global-agent": "^3.0.0",
-    "got": "13.0.0",
-    "iconv-lite": "^0.6.3",
-    "js-yaml": "^4.1.0",
-    "jws": "^4.0.0",
-    "node-stream-zip": "^1.15.0",
-    "packageurl-js": "1.0.2",
-    "prettify-xml": "^1.2.0",
-    "properties-reader": "^2.3.0",
-    "semver": "^7.5.3",
-    "ssri": "^10.0.4",
-    "table": "^6.8.1",
-    "tar": "^6.2.0",
-    "uuid": "^9.0.1",
-    "xml-js": "^1.6.11",
-    "xmlbuilder": "^15.1.1",
-    "yargs": "^17.7.2",
-    "zlib": "^1.0.5"
-  },
-  "optionalDependencies": {
-    "@appthreat/atom": "1.8.0",
-    "@appthreat/cdx-proto": "^0.0.4",
-    "@cyclonedx/cdxgen-plugins-bin": "^1.5.4",
-    "@cyclonedx/cdxgen-plugins-bin-arm64": "^1.5.4",
-    "@cyclonedx/cdxgen-plugins-bin-ppc64": "^1.5.4",
-    "@cyclonedx/cdxgen-plugins-bin-windows-amd64": "^1.5.4",
-    "body-parser": "^1.20.2",
-    "compression": "^1.7.4",
-    "connect": "^3.7.0",
-    "jsonata": "^2.0.3",
-    "sequelize": "^6.35.2",
-    "sqlite3": "^5.1.6"
+    "hbom": "bin/hbom.js",
+    "obom": "bin/cdxgen.js",
+    "tracebom": "bin/tracebom.js",
+    "saasbom": "bin/cdxgen.js",
+    "spdxgen": "bin/cdxgen.js"
   },
   "files": [
     "*.js",
+    "lib/**",
     "bin/",
-    "data/"
+    "!bin/*.poku.js",
+    "!lib/**/*.poku.js",
+    "!lib/third-party/arborist/snapshots/",
+    "data/",
+    "types/",
+    "!types/*.tsbuildinfo",
+    "index.cjs"
   ],
+  "scripts": {
+    "check:agent-plugin": "node contrib/check-agent-plugin.js",
+    "check:boundaries": "node contrib/check-boundaries.js",
+    "check:lib-paths": "node contrib/check-lib-paths.js",
+    "check:validators": "node contrib/gen-validators.mjs --check",
+    "check:vendor-arborist": "node contrib/check-vendored-arborist.js",
+    "gen-types": "pnpm exec tsc",
+    "gen:validators": "node contrib/gen-validators.mjs",
+    "install:frozen": "pnpm install --config.strict-dep-builds=true --frozen-lockfile --package-import-method copy",
+    "install:prod": "pnpm install --config.strict-dep-builds=true --frozen-lockfile --package-import-method copy --prod",
+    "lint": "biome check --write",
+    "lint:check": "biome check",
+    "lint:errors": "biome check --diagnostic-level=error",
+    "test": "poku",
+    "test:bun": "node contrib/alt-runtime-tests.js bun",
+    "test:deno": "deno task test",
+    "test:deno:unit": "node contrib/alt-runtime-tests.js deno",
+    "test:golden": "node contrib/golden-runner.js && node contrib/mutation-tests.js && node contrib/shuffle-tests.js && node contrib/cassette-metadata-tests.js && node contrib/fetch-parity-test.js",
+    "test:rs-disable": "node contrib/rs-disable-golden-test.js",
+    "watch": "poku --watch"
+  },
+  "dependencies": {
+    "@babel/parser": "8.1.3",
+    "@babel/traverse": "8.1.4",
+    "@cdxgen/cdx-purl": "0.0.6",
+    "@isaacs/string-locale-compare": "1.1.0",
+    "@npmcli/fs": "6.0.0",
+    "@npmcli/map-workspaces": "6.0.1",
+    "@npmcli/name-from-folder": "5.0.0",
+    "@npmcli/package-json": "8.0.1",
+    "common-ancestor-path": "2.0.0",
+    "edn-data": "1.2.3",
+    "glob": "14.0.7",
+    "node-stream-zip": "1.17.0",
+    "npm-package-arg": "14.0.0",
+    "parse-conflict-json": "6.0.0",
+    "semver": "7.8.6",
+    "smol-toml": "1.9.1",
+    "tar": "7.5.24",
+    "treeverse": "3.0.0",
+    "undici": "8.14.0",
+    "walk-up-path": "4.0.0",
+    "yaml": "2.9.1",
+    "yargs": "18.2.0"
+  },
   "devDependencies": {
-    "caxa": "^3.0.1",
-    "docsify-cli": "^4.4.4",
-    "eslint": "^8.56.0",
-    "eslint-config-prettier": "^9.1.0",
-    "eslint-plugin-prettier": "^5.1.2",
-    "jest": "^29.7.0",
-    "prettier": "3.1.1"
+    "@biomejs/biome": "2.6.9",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "esmock": "3.0.0",
+    "poku": "4.5.0",
+    "sinon": "22.1.0",
+    "typescript": "^7.0.2"
+  },
+  "optionalDependencies": {
+    "@appthreat/atom": "4.0.5",
+    "@appthreat/atom-parsetools": "2.0.1",
+    "@cdxgen/cdx-hbom": "0.8.0",
+    "@cdxgen/cdx-proto": "2.3.1",
+    "@cdxgen/cdxgen-plugins-bin": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-darwin-amd64": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-darwin-arm64": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-linux-amd64": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-linux-arm": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-linux-arm64": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-linux-ppc64": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-linuxmusl-amd64": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-linuxmusl-arm64": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-windows-amd64": "4.4.0",
+    "@cdxgen/cdxgen-plugins-bin-windows-arm64": "4.4.0",
+    "@cdxgen/safer-exec": "1.3.0",
+    "body-parser": "2.4.0",
+    "compression": "1.8.2",
+    "connect": "3.7.0",
+    "jsonata": "2.3.0"
+  },
+  "packageManager": "pnpm@12.26.0+sha512.5b4e5e08e703dcbc8bfe091e747d1cf70b3449d96da39137b050cb4904f3eaa4ce3cf9e45fb09a3290a64f03d8e8b370f95b90ef9a937fd00fb39f83348345a9",
+  "engines": {
+    "node": ">=24",
+    "pnpm": ">=12"
+  },
+  "devEngines": {
+    "runtime": [
+      {
+        "name": "node",
+        "version": ">=24",
+        "onFail": "ignore"
+      },
+      {
+        "name": "bun",
+        "version": "1.4.2",
+        "onFail": "ignore"
+      },
+      {
+        "name": "deno",
+        "version": "2.9.6",
+        "onFail": "ignore"
+      }
+    ]
   }
 }

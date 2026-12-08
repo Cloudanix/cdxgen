@@ -1,0 +1,156 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>cdxgen/.github",
+    "config:best-practices",
+    ":disableRateLimiting",
+    ":enableVulnerabilityAlerts",
+    ":maintainLockFilesDisabled",
+    ":separateMultipleMajorReleases",
+    "customManagers:biomeVersions",
+    "customManagers:dockerfileVersions"
+  ],
+  "labels": ["dependency"],
+  "minimumReleaseAge": "1 day",
+  "minimumReleaseAgeBehaviour": "timestamp-optional",
+  "internalChecksFilter": "strict",
+  "gitIgnoredAuthors": [
+    "41898282+github-actions[bot]@users.noreply.github.com"
+  ],
+  "nuget": {
+    "ignorePaths": ["**/test/**"]
+  },
+  "packageRules": [
+    {
+      "matchDepTypes": ["engines"],
+      "rangeStrategy": "auto"
+    },
+    {
+      "description": "cdxgen images: separate minor and patch releases, required for the following rules to work correctly",
+      "matchDatasources": ["docker"],
+      "matchFileNames": ["ci/**/Dockerfile.*"],
+      "extends": [":separatePatchReleases"],
+      "rebaseWhen": "conflicted"
+    },
+    {
+      "description": "cdxgen images: exclude major version updates for images pinned to a specific major version by filename convention",
+      "matchDatasources": ["docker"],
+      "matchFileNames": ["/ci\\/.*\\/Dockerfile.*\\d+$/"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "cdxgen images: exclude major and minor version updates for images pinned to a specific major and minor version by filename convention",
+      "matchDatasources": ["docker"],
+      "matchFileNames": ["/ci\\/.*\\/Dockerfile.*\\d+\\.\\d+$/"],
+      "matchUpdateTypes": ["major", "minor"],
+      "enabled": false
+    },
+    {
+      "description": "cdxgen images: exclude major, minor and patch version updates for images pinned to a specific major and minor version by filename convention",
+      "matchDatasources": ["docker"],
+      "matchFileNames": ["/ci\\/.*\\/Dockerfile.*\\d+\\.\\d+\\.\\d+$/"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "enabled": false
+    },
+    {
+      "description": "cdxgen images: limit sdk updates to non-major updates as we explicitly set these versions",
+      "matchDatasources": [
+        "golang-version",
+        "gradle-version",
+        "maven",
+        "node-version"
+      ],
+      "matchFileNames": ["ci/**/*"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "Limit .versions/* files updates to non-major update types as we explicitly set major versions",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": [".versions/*"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": ".versions/nvm can update minor and patch as well",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": [".versions/nvm"],
+      "matchUpdateTypes": ["major", "minor", "patch"]
+    },
+    {
+      "description": "all GitHub Actions",
+      "extends": ["helpers:pinGitHubActionDigests"],
+      "rebaseWhen": "conflicted"
+    },
+    {
+      "description": "digest pins for latest tags",
+      "matchDatasources": ["docker"],
+      "matchUpdateTypes": ["digest"],
+      "matchCurrentValue": "latest",
+      "rebaseWhen": "conflicted"
+    },
+    {
+      "description": "Disable digest pins for cyclonedx/cdxgen-ruby-builder",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["ghcr.io/cdxgen/cdxgen-ruby-builder"],
+      "matchUpdateTypes": ["pinDigest"],
+      "enabled": false
+    },
+    {
+      "description": "Wait 7 days before updating Node.js versions",
+      "matchPackageNames": ["/(?:^|/)node$/"],
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "matchPackageNames": ["@biomejs/**"],
+      "groupName": "@biomejs/biome"
+    },
+    {
+      "matchManagers": ["npm"],
+      "groupName": "cdxgen plugins",
+      "matchPackageNames": ["@cdxgen/cdxgen-plugins-bin**"]
+    },
+    {
+      "matchManagers": ["npm"],
+      "groupName": "string-width",
+      "matchPackageNames": ["/^string-width/"]
+    },
+    {
+      "matchManagers": ["npm"],
+      "groupName": "strip-ansi",
+      "matchPackageNames": ["/^strip-ansi/"]
+    },
+    {
+      "matchManagers": ["npm"],
+      "groupName": "wrap-ansi",
+      "matchPackageNames": ["/^wrap-ansi/"]
+    },
+    {
+      "matchManagers": ["docker"],
+      "matchPackageNames": ["dependencytrack/**"],
+      "groupName": "dependencytrack"
+    }
+  ],
+  "customManagers": [
+    {
+      "description": "Custom manager for devEngines runtime in package.json",
+      "customType": "jsonata",
+      "fileFormat": "json",
+      "managerFilePatterns": ["/^package.json$/"],
+      "matchStrings": [
+        "devEngines.runtime.{ \"depName\": name, \"currentValue\": version, \"depType\": \"devDependencies\"}",
+        "devEngines.packageManager.{ \"depName\": name, \"currentValue\": version, \"depType\": \"packageManager\"}"
+      ],
+      "datasourceTemplate": "npm"
+    },
+    {
+      "description": "Custom manager to maintain ./versions/* files used within GitHub workflows",
+      "customType": "regex",
+      "managerFilePatterns": ["/.versions/.*/"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>[a-zA-Z0-9-._]+?) depName=(?<depName>[^\\s]+?)\\s+(?<currentValue>.+?)(\\s)?$"
+      ]
+    }
+  ]
+}

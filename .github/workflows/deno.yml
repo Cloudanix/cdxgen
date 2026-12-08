@@ -1,0 +1,101 @@
+name: Deno CI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/deno.yml'
+      - 'bin/**'
+      - 'contrib/check-jsr-size.js'
+      - 'data/**'
+      - 'deno.json'
+      - 'index.cjs'
+      - 'jsr.json'
+      - 'lib/**'
+      - 'package.json'
+      - 'test/deno/**'
+      - 'test/data/**'
+      - 'types/**'
+  push:
+    branches:
+      - master
+      - release/*
+    tags:
+      - 'v*'
+    paths:
+      - '.github/workflows/deno.yml'
+      - 'bin/**'
+      - 'contrib/check-jsr-size.js'
+      - 'data/**'
+      - 'deno.json'
+      - 'index.cjs'
+      - 'jsr.json'
+      - 'lib/**'
+      - 'package.json'
+      - 'test/deno/**'
+      - 'test/data/**'
+      - 'types/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token
+permissions: {}
+
+# Gradle and Maven fetch from Google's mirror of Maven Central. Maven Central
+# answers the shared runners with HTTP 429, which fails the JVM tests for a
+# reason unrelated to the change under test.
+env:
+  MAVEN_CENTRAL_MIRROR: "true"
+
+jobs:
+  deno-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['ubuntu-24.04', 'macos-latest', 'windows-latest']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Setup deno
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed  # v2.0.5
+        with:
+          deno-version: v2.x
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p bomresults
+      - name: JSR package stays under the registry size limit
+        if: runner.os == 'Linux'
+        run: node contrib/check-jsr-size.js --top 10
+      - name: Deno test suite runs under the Deno runtime
+        shell: bash
+        run: pnpm test:deno
+      # Windows is excluded until the suite has been shown to pass there under
+      # deno; the smoke tests below still cover all three platforms.
+      - name: Unit test suite runs under the Deno runtime
+        if: runner.os != 'Windows'
+        shell: bash
+        run: pnpm run test:deno:unit
+      - name: cdxgen runs under the deno runtime
+        shell: bash
+        run: |
+          deno run --allow-read --allow-env --allow-run --allow-sys --allow-write --allow-net bin/cdxgen.js --version
+          # Generate an SBOM for a deno project using the deno runtime itself.
+          deno run --allow-read --allow-env --allow-run --allow-sys --allow-write --allow-net bin/cdxgen.js -t deno -o bomresults/bom-deno-runtime.json test/data/deno-project --no-recurse --fail-on-error
+          node -e "const b=require('./bomresults/bom-deno-runtime.json'); if ((b.components||[]).length !== 14) { console.error('Expected 14 components, got', (b.components||[]).length); process.exit(1); }"
+      - name: cdxgen parses deno.lock under node.js
+        shell: bash
+        run: |
+          node bin/cdxgen.js -t deno -o bomresults/bom-deno-node.json test/data/deno-project --no-recurse --fail-on-error
+          node -e "const b=require('./bomresults/bom-deno-node.json'); if ((b.components||[]).length !== 14) { console.error('Expected 14 components, got', (b.components||[]).length); process.exit(1); }"

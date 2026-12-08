@@ -1,0 +1,88 @@
+name: Bun CI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/bun.yml'
+      - 'bin/**'
+      - 'data/**'
+      - 'index.cjs'
+      - 'lib/**'
+      - 'package.json'
+      - 'test/data/**'
+  push:
+    branches:
+      - master
+      - release/*
+    tags:
+      - 'v*'
+    paths:
+      - '.github/workflows/bun.yml'
+      - 'bin/**'
+      - 'data/**'
+      - 'index.cjs'
+      - 'lib/**'
+      - 'package.json'
+      - 'test/data/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token
+permissions: {}
+
+# Gradle and Maven fetch from Google's mirror of Maven Central. Maven Central
+# answers the shared runners with HTTP 429, which fails the JVM tests for a
+# reason unrelated to the change under test.
+env:
+  MAVEN_CENTRAL_MIRROR: "true"
+
+jobs:
+  bun-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['ubuntu-24.04', 'macos-latest', 'windows-latest']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Setup bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          mkdir -p bomresults
+      # Windows is excluded until the suite has been shown to pass there under
+      # bun; the smoke tests below still cover all three platforms.
+      - name: Unit test suite runs under the bun runtime
+        if: runner.os != 'Windows'
+        shell: bash
+        run: pnpm run test:bun
+      - name: cdxgen runs under the bun runtime (regression test for #4245)
+        shell: bash
+        run: |
+          bun bin/cdxgen.js --version
+          # Generate an SBOM for a bun project using the bun runtime itself.
+          bun bin/cdxgen.js -t bun -o bomresults/bom-bun-runtime.json test/data/bun --no-recurse --fail-on-error
+          node -e "const b=require('./bomresults/bom-bun-runtime.json'); if ((b.components||[]).length !== 13) { console.error('Expected 13 components, got', (b.components||[]).length); process.exit(1); }"
+          # Workspace members the root does not declare must still hang off the root.
+          bun bin/cdxgen.js -t bun -o bomresults/bom-bun-monorepo-runtime.json test/data/bun/monorepo --no-recurse --fail-on-error
+          node contrib/check-bom-reachability.js bomresults/bom-bun-monorepo-runtime.json 11
+      - name: cdxgen parses bun.lock under node.js
+        shell: bash
+        run: |
+          node bin/cdxgen.js -t bun -o bomresults/bom-bun-node.json test/data/bun --no-recurse --fail-on-error
+          node -e "const b=require('./bomresults/bom-bun-node.json'); if ((b.components||[]).length !== 13) { console.error('Expected 13 components, got', (b.components||[]).length); process.exit(1); }"
+          node bin/cdxgen.js -t bun -o bomresults/bom-bun-monorepo-node.json test/data/bun/monorepo --no-recurse --fail-on-error
+          node contrib/check-bom-reachability.js bomresults/bom-bun-monorepo-node.json 11

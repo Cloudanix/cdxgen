@@ -2,52 +2,172 @@ name: Reachables tests
 
 on:
   pull_request:
+    paths:
+      - '.github/workflows/java-reachables-test.yml'
+      - '.nvmrc'
+      - '.pnpmfile.cjs'
+      - 'bin/**'
+      - 'data/**'
+      - 'index.cjs'
+      - 'lib/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '!**.poku.js'
   workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token
+permissions: {}
+
 jobs:
-  build:
+  java-js-sample-tests:
     strategy:
       fail-fast: false
       matrix:
-        node-version: ['21.x']
-        os: ['ubuntu-latest']
+        # 27 exercises the newest JDK GA: the compile and reachables steps
+        # surface build-tool or plugin incompatibilities on Java 27 early.
+        java-version: ['25', '27']
+        os: ['ubuntu-24.04']
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up JDK
-        uses: actions/setup-java@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK ${{ matrix.java-version }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with:
           distribution: 'temurin'
-          java-version: '19'
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v3
+          java-version: ${{ matrix.java-version }}
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: ${{ matrix.node-version }}
-      - name: npm install, build
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install, build
         run: |
-          npm install
-          npm run build --if-present
+          pnpm install:frozen
           mkdir -p repotests
           mkdir -p bomresults
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'DependencyTrack/dependency-track'
           path: 'repotests/dependency-track'
-      - uses: actions/checkout@v4
+          ref: '08f93725a250935e0c7ef60ffc6dc1c13604cd0e'  # 4.11.1 as of 2026-10-29
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: 'drogonframework/drogon'
-          path: 'repotests/drogon'
+          persist-credentials: false
+          repository: 'DependencyTrack/frontend'
+          path: 'repotests/frontend'
+          ref: '7beba5a31f468880edd721d2acec4ed8eaa9273c'  # 4.13.0 as of 2026-10-29
       - name: compile
         run: |
           cd repotests/dependency-track
           mvn -q clean compile -DskipTests -Dmaven.test.skip=true
-      - name: repotests
+      - name: reachables tests - java
         run: |
           node bin/cdxgen.js -p -t java --profile research -o repotests/dependency-track/bom.json repotests/dependency-track
-          cp -rf repotests/dependency-track/*.json *.slices.json bomresults/
-          cd repotests/drogon/examples
-          node ../../../bin/cdxgen.js -p -t c --profile research -o bom.json .
-          cd ../../..
-      - uses: actions/upload-artifact@v3
+          ls -ltr repotests/dependency-track/
+          cp -rf repotests/dependency-track/*.json bomresults/
+        env:
+          CDXGEN_DEBUG_MODE: verbose
+      - name: reachables tests - js
+        run: |
+          node bin/cdxgen.js -p -t js --profile research -o repotests/frontend/bom.json repotests/frontend
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: bomresults
           path: bomresults
+
+#  ruby-samples:
+#    strategy:
+#      fail-fast: false
+#      matrix:
+#        os: ["ubuntu-24.04"]
+#    runs-on: ${{ matrix.os }}
+#    steps:
+#      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+#        with:
+#          persist-credentials: false
+#      - name: setup paths
+#        run: |
+#          mkdir -p repotests
+#          mkdir -p rubyresults
+#      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+#        with:
+#          persist-credentials: false
+#          repository: 'bionomia/bionomia'
+#          path: 'repotests/bionomia'
+#          ref: '5ada8b5f4a5f68561a7195e2badc2f744dc4676e'
+#      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+#        with:
+#          persist-credentials: false
+#          repository: 'OWASP/railsgoat'
+#          path: 'repotests/railsgoat'
+#          ref: 'c1e8ff1e3b24a1c48fcfc9fbee0f65dc296b49d9'
+#      - name: generate reachables sbom - bionomia
+#        run: |
+#          mkdir -p $GITHUB_WORKSPACE/rubyresults/bionomia
+#          cd repotests/bionomia
+#          docker run --rm -v /tmp:/tmp -v $(pwd):/app:rw -t ghcr.io/cdxgen/cdxgen-debian-ruby33:v13 -r /app -o /app/bom.json -t ruby --profile research
+#          cp bom.json *.slices.json $GITHUB_WORKSPACE/rubyresults/bionomia
+#      - name: generate reachables sbom - railsgoat
+#        run: |
+#          mkdir -p $GITHUB_WORKSPACE/rubyresults/railsgoat
+#          cd repotests/railsgoat
+#          docker run --rm -v /tmp:/tmp -v $(pwd):/app:rw -t ghcr.io/cdxgen/cdxgen-debian-ruby26:v13 -r /app -o /app/bom.json -t ruby --profile research
+#          cp bom.json *.slices.json $GITHUB_WORKSPACE/rubyresults/railsgoat
+#      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+#        with:
+#          name: rubyresults
+#          path: rubyresults
+#
+#  scala-samples:
+#    strategy:
+#      fail-fast: false
+#      matrix:
+#        os: ["ubuntu-24.04"]
+#    runs-on: ${{ matrix.os }}
+#    steps:
+#      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+#        with:
+#          persist-credentials: false
+#      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+#        with:
+#          persist-credentials: false
+#          repository: 'playframework/play-samples'
+#          path: 'repotests/play-samples'
+#          ref: '0dccba17856e89dbb5e457ab760efb14cc691395'
+#      - name: setup paths
+#        run: |
+#          mkdir -p repotests
+#          mkdir -p scalaresults
+#      - name: generate reachables sbom - play-scala-rest-api-example
+#        run: |
+#          mkdir -p $GITHUB_WORKSPACE/scalaresults/play-scala-rest-api-example
+#          cd repotests/play-samples/play-scala-rest-api-example
+#          docker run --rm -v /tmp:/tmp -v $(pwd):/app:rw -t ghcr.io/cdxgen/cdxgen-temurin-java21:v13 -r /app -o /app/bom.json -t scala --profile research
+#          cp *.json $GITHUB_WORKSPACE/scalaresults/play-scala-rest-api-example
+#      - name: generate reachables sbom - play-scala-slick-example
+#        run: |
+#          mkdir -p $GITHUB_WORKSPACE/scalaresults/play-scala-slick-example
+#          cd repotests/play-samples/play-scala-slick-example
+#          docker run --rm -v /tmp:/tmp -v $(pwd):/app:rw -t ghcr.io/cdxgen/cdxgen-temurin-java21:v13 -r /app -o /app/bom.json -t scala --profile research
+#          cp *.json $GITHUB_WORKSPACE/scalaresults/play-scala-slick-example
+#      - name: generate reachables sbom - play-scala-starter-example/
+#        run: |
+#          mkdir -p $GITHUB_WORKSPACE/scalaresults/play-scala-starter-example
+#          cd repotests/play-samples/play-scala-starter-example
+#          docker run --rm -v /tmp:/tmp -v $(pwd):/app:rw -t ghcr.io/cdxgen/cdxgen-temurin-java21:v13 -r /app -o /app/bom.json -t scala --profile research
+#          cp *.json $GITHUB_WORKSPACE/scalaresults/play-scala-starter-example
+#      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+#        with:
+#          name: scalaresults
+#          path: scalaresults

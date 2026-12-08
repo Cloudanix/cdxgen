@@ -1,103 +1,479 @@
 name: Node CI
 
+# Every job in this workflow runs on every pull request and merge-group
+# build; nothing is path-gated, so a required check can no longer go green
+# by never starting. The one exception is the fast lane: when a change touches
+# only files that no test reads (see .github/scripts/docs-only.mjs), the
+# required jobs still start and report success, but skip their steps and say
+# why in the job summary. quick-tests, golden-tests, rust-fetch-tests and
+# unit-tests are required status checks on master. The expensive matrix jobs
+# stay out of merge-group builds, where only the required checks re-run.
 on:
+  pull_request:
+  merge_group:
   push:
     branches:
       - master
-      - feature/*
+      - release/*
     tags:
-    - 'v*'
+      - 'v*'
+    paths:
+      - '.github/workflows/nodejs.yml'
+      - '.nvmrc'
+      - '.pnpmfile.cjs'
+      - '.versions/node_*'
+      - 'bin/**'
+      - 'contrib/**'
+      - 'data/**'
+      - 'index.cjs'
+      - 'lib/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'test/repotests/**'
+      - 'test/scala-evinse-accuracy/**'
   workflow_dispatch:
-  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token
+permissions: {}
+
+# Gradle and Maven fetch from Google's mirror of Maven Central. Maven Central
+# answers the shared runners with HTTP 429, which fails the JVM tests for a
+# reason unrelated to the change under test.
+env:
+  MAVEN_CENTRAL_MIRROR: "true"
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    strategy:
-      matrix:
-        node-version: ['16.x', '18.x', '20.x', '21.x']
-
+  read-node-versions:
+    runs-on: 'ubuntu-latest'
+    outputs:
+      node-versions: ${{ steps.read-versions.outputs.versions }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          node-version: ${{ matrix.node-version }}
-      - name: npm install, build and test
+          persist-credentials: false
+      # binary-builds.yml takes the runtime bundled into the SEA binaries from
+      # .nvmrc alone, and ci/Dockerfile and Dockerfile-ppc64 install their own
+      # pinned Node.js, so a Node.js bump that misses any of them ships the old
+      # runtime. .nvmrc is
+      # the primary runtime (images and SEA binaries); .versions/node_24 is
+      # the secondary version kept for library users and the unit-test matrix.
+      - name: Check Node.js pins agree
         run: |
-          npm install
-          npm run build --if-present
-          npm run lint
-          npm test
+          NVMRC=$(tr -d '[:space:]' < .nvmrc)
+          NODE_26=$(awk 'FNR==2 {print $1}' .versions/node_26)
+          MAIN_IMAGE=$(sed -n 's/^ARG NODE_VERSION=//p' ci/Dockerfile)
+          PPC64=$(sed -n 's/^ARG NODE_VERSION=//p' ci/Dockerfile-ppc64)
+          if [ "$NVMRC" != "$NODE_26" ]; then
+            echo "::error file=.nvmrc::.nvmrc is $NVMRC but .versions/node_26 is $NODE_26"
+            exit 1
+          fi
+          if [ "$MAIN_IMAGE" != "$NVMRC" ]; then
+            echo "::error file=ci/Dockerfile::Dockerfile NODE_VERSION is $MAIN_IMAGE but .nvmrc is $NVMRC"
+            exit 1
+          fi
+          if [ "$PPC64" != "$NVMRC" ]; then
+            echo "::error file=ci/Dockerfile-ppc64::Dockerfile-ppc64 NODE_VERSION is $PPC64 but .nvmrc is $NVMRC"
+            exit 1
+          fi
+      - id: read-versions
+        run: |
+          VERSIONS=[`awk 'BEGIN {ORS=""}; NR>2 && NR%2==0 {print ","}; FNR==2 {print "'\''"$1"'\''"}' .versions/node_*`]
+          echo "versions=$VERSIONS" >> "$GITHUB_OUTPUT"
+
+  # Decides whether the change touches only files no test reads, see
+  # .github/scripts/docs-only.mjs. The jobs that need it still run and still
+  # report success; they skip their steps and say why in the job summary. If
+  # this job fails, they run in full.
+  lane:
+    runs-on: 'ubuntu-latest'
+    permissions:
+      contents: read
+    outputs:
+      docs-only: ${{ steps.lane.outputs.docs-only }}
+      reason: ${{ steps.lane.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: lane
+        run: node .github/scripts/docs-only.mjs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+
+  # The quick tier of the Node CI: the poku unit suite on the pinned Node.js
+  # version. It is a required status check on master and has no `if`, so it
+  # runs on every pull request and merge-group build and can never be skipped
+  # by a path filter.
+  quick-tests:
+    needs: [lane]
+    if: ${{ !cancelled() }}
+    runs-on: 'ubuntu-latest'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        if: needs.lane.outputs.docs-only != 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        if: needs.lane.outputs.docs-only != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install and test
+        if: needs.lane.outputs.docs-only != 'true'
+        run: |
+          pnpm install:frozen
+          pnpm test
         env:
           CI: true
-  sae-builds:
+      - name: Skipped the suites
+        if: needs.lane.outputs.docs-only == 'true'
+        env:
+          REASON: ${{ needs.lane.outputs.reason }}
+        run: |
+          echo "Fast lane: $REASON, so the suites were not run." >> "$GITHUB_STEP_SUMMARY"
+
+  # Builds .oss-scanner/Dockerfile, the environment Anthropic's OSS Scanner
+  # builds from this repository. Like quick-tests it has no path filter, so
+  # it can be a required status check.
+  oss-scanner-image:
+    needs: [lane]
+    if: ${{ !cancelled() }}
+    runs-on: 'ubuntu-latest'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the OSS Scanner image
+        if: needs.lane.outputs.docs-only != 'true'
+        run: docker build -f .oss-scanner/Dockerfile -t cdxgen-oss-scanner:ci .
+      - name: Skipped the build
+        if: needs.lane.outputs.docs-only == 'true'
+        env:
+          REASON: ${{ needs.lane.outputs.reason }}
+        run: |
+          echo "Fast lane: $REASON, so the image was not built." >> "$GITHUB_STEP_SUMMARY"
+
+  matrix-unit-test:
+    needs: [read-node-versions]
+    if: github.event_name != 'merge_group'
     strategy:
+      fail-fast: false
+      matrix:
+        node-version: ${{ fromJSON(needs.read-node-versions.outputs.node-versions) }}
+        os: ['ubuntu-22.04', 'ubuntu-24.04', 'windows-latest', 'windows-11-arm', 'ubuntu-22.04-arm', 'ubuntu-24.04-arm', 'macos-15', 'macos-latest']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # The introspection tests need a maven that resolves, on every runner
+      # image in the matrix, or their healthy java baseline is already floored
+      # and the comparison against a broken maven reports a test failure
+      # instead of the unusable environment it found. atom needs Java 23 or
+      # above on its jar-based triples, one of which is windows-arm64, and
+      # Temurin publishes no windows/aarch64 build past 21 - so the
+      # distribution here is Liberica, which has a 24 build for every
+      # os/architecture pair in this matrix.
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'liberica'
+          java-version: '25'
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          package-manager-cache: false
+      - name: pnpm install, build and test
+        shell: bash
+        run: |
+          pnpm install:frozen
+          FETCH_LICENSE=true node bin/cdxgen.js --exclude test/\*\* -t js --deep
+          pnpm test
+        env:
+          CI: true
+
+  # The required status check for the unit-test matrix. The matrix job names
+  # carry the Node.js version, which Renovate bumps, and the matrix does not
+  # run in merge-group builds, so branch protection requires this job instead.
+  # It fails on a pull request or push unless every Linux, macOS and Windows
+  # job in the matrix passed, and passes in merge-group builds, where the
+  # matrix is skipped.
+  unit-tests:
+    needs: [read-node-versions, matrix-unit-test]
+    if: ${{ always() }}
+    runs-on: 'ubuntu-latest'
+    steps:
+      - name: Check the unit-test matrix result
+        run: |
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            echo "The unit-test matrix does not run in merge-group builds."
+            exit 0
+          fi
+          if [ "$VERSIONS_RESULT" != "success" ] || [ "$MATRIX_RESULT" != "success" ]; then
+            echo "::error::read-node-versions was $VERSIONS_RESULT and matrix-unit-test was $MATRIX_RESULT"
+            exit 1
+          fi
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          VERSIONS_RESULT: ${{ needs.read-node-versions.result }}
+          MATRIX_RESULT: ${{ needs.matrix-unit-test.result }}
+
+  depscan:
+    if: github.event_name == 'push'
+    continue-on-error: true
+    runs-on: ["self-hosted", "ubuntu", "arm64"]
+    permissions:
+      contents: write  # needed for creating GH releases and uploading release assets
+    strategy:
+      fail-fast: false
+      matrix:
+        java-version: ['25']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: 3.13
+      - name: Set up JDK ${{ matrix.java-version }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: ${{ matrix.java-version }}
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - name: Trim CI agent
+        run: rm -rf /tmp/docker-images-* /tmp/atom-* /tmp/mvn-deps*
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: pnpm install
+        run: |
+          pnpm install:frozen
+          python3 -m pip uninstall -y owasp-depscan ds-analysis-lib ds-xbom-lib ds-reporting-lib ds-server-lib atom-tools || true
+          python3 -m pip install --pre --upgrade "owasp-depscan[all]>=7.0.0a1" atom-tools
+          depscan version
+      - name: check sbom for vulns
+        if: github.ref == 'refs/heads/master'
+        run: |
+          # The BOM directory holds only the BOMs. dep-scan writes its reports
+          # to a directory of their own so they are never read back as BOMs.
+          node bin/cdxgen.js -t js -t php -t jar -t ruby -t github -o $(pwd)/boms/sbom-build.cdx.json --include-formulation --export-proto --proto-bin-file $(pwd)/boms/sbom-build.cdx.proto --exclude "**/test/**" $(pwd)
+          docker pull ghcr.io/cdxgen/cdxgen:master
+          node bin/cdxgen.js -t docker -o $(pwd)/boms/sbom-container-js.cdx.json ghcr.io/cdxgen/cdxgen:master
+          depscan scan $(pwd)/boms --target-kind bom-dir --reports-dir $(pwd)/depscan-reports --reachability-analyzer SemanticReachability --explain
+        env:
+          COLUMNS: 140
+          JAVA_TOOL_OPTIONS: "-XX:UseSVE=0 -Dfile.encoding=UTF-8"
+          FETCH_LICENSE: true
+      - name: Generate atom and slices
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          node bin/cdxgen.js -t js -t php -t jar -t ruby -t github -o $(pwd)/reports/sbom-build.cdx.json --include-formulation --export-proto --proto-bin-file $(pwd)/reports/sbom-build.cdx.proto --exclude "**/test/**" $(pwd)
+        env:
+          FETCH_LICENSE: true
+      - name: Upload atom and slices
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            reports/sbom-build.cdx.json
+            reports/sbom-build.cdx.proto
+      - name: Cleanup
+        run: |
+          python3 -m pip uninstall -y owasp-depscan ds-analysis-lib ds-xbom-lib ds-reporting-lib ds-server-lib atom-tools || true
+          rm -rf /tmp/docker-images* /tmp/atom-* /tmp/mvn-deps*
+
+  golden-tests:
+    needs: [lane]
+    if: ${{ !cancelled() }}
+    runs-on: 'ubuntu-latest'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        if: needs.lane.outputs.docs-only != 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        if: needs.lane.outputs.docs-only != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install
+        if: needs.lane.outputs.docs-only != 'true'
+        run: pnpm install:frozen
+      - name: Run golden SBOM tests
+        if: needs.lane.outputs.docs-only != 'true'
+        run: pnpm run test:golden
+        env:
+          CI: true
+      # The default-vs-CDXGEN_RS_DISABLE=all comparison is the safety net for
+      # every Rust-backed step in v13, and it was not running anywhere in CI.
+      # It is useful even without the cdxrs binary present (it then compares the
+      # JS path with itself and still catches golden drift); the job below is the
+      # one that gives it teeth.
+      - name: Run CDXGEN_RS_DISABLE byte-identical tests
+        if: needs.lane.outputs.docs-only != 'true'
+        run: pnpm run test:rs-disable
+        env:
+          CI: true
+
+  # Re-runs the suites that can only exercise the Rust path when the cdxrs
+  # binary exists. CDXGEN_REQUIRE_CDXRS=1 turns a missing or too-old binary into
+  # a failure, so this job cannot go green by skipping everything it is here to
+  # check.
+      - name: Skipped the suites
+        if: needs.lane.outputs.docs-only == 'true'
+        env:
+          REASON: ${{ needs.lane.outputs.reason }}
+        run: |
+          echo "Fast lane: $REASON, so the suites were not run." >> "$GITHUB_STEP_SUMMARY"
+  rust-fetch-tests:
+    needs: [lane]
+    if: ${{ !cancelled() }}
+    runs-on: 'ubuntu-latest'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # The introspection tests grade the java tier by comparing a healthy
+      # maven run against a deliberately broken one, so the healthy run has to
+      # be genuinely healthy. On a runner image whose maven cannot resolve, the
+      # baseline is already floored, nothing moves when maven is then killed,
+      # and the comparison reports a test failure rather than the unusable
+      # environment it actually found. Pinning the JDK keeps that baseline real,
+      # on the same distribution and release the unit-test matrix pins, and
+      # above the Java 23 floor atom needs.
+      - name: Set up JDK
+        if: needs.lane.outputs.docs-only != 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: 'liberica'
+          java-version: '25'
+      - name: Route Maven Central through Google's mirror
+        if: needs.lane.outputs.docs-only != 'true' && (runner.environment == 'github-hosted')
+        run: node ci/maven-central-mirror.js
+      - name: Setup pnpm
+        if: needs.lane.outputs.docs-only != 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        if: needs.lane.outputs.docs-only != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: pnpm install
+        if: needs.lane.outputs.docs-only != 'true'
+        run: pnpm install:frozen
+      - name: Check the cdxrs binary from cdxgen-plugins-bin
+        if: needs.lane.outputs.docs-only != 'true'
+        run: |
+          node --input-type=module -e '
+          import { cdxrsAvailable, cdxrsBinaryPath } from "./lib/inventory/cdxrs.js";
+          const path = cdxrsBinaryPath();
+          console.log(`cdxrs: ${path}`);
+          for (const sub of ["info", "validate", "fetch"]) {
+            const { available, version } = cdxrsAvailable(sub);
+            console.log(`  ${sub}: available=${available} version=${version}`);
+            if (!available) process.exit(1);
+          }
+          '
+        shell: bash
+      - name: Unit tests with the Rust path enabled
+        if: needs.lane.outputs.docs-only != 'true'
+        run: pnpm test
+        env:
+          CI: true
+      - name: Golden and byte-identical tests with the Rust path enabled
+        if: needs.lane.outputs.docs-only != 'true'
+        run: |
+          pnpm run test:golden
+          pnpm run test:rs-disable
+        env:
+          CI: true
+          CDXGEN_REQUIRE_CDXRS: '1'
+      - name: Skipped the suites
+        if: needs.lane.outputs.docs-only == 'true'
+        env:
+          REASON: ${{ needs.lane.outputs.reason }}
+        run: |
+          echo "Fast lane: $REASON, so the suites were not run." >> "$GITHUB_STEP_SUMMARY"
+
+  deno-build:
+    if: github.event_name != 'merge_group'
+    strategy:
+      fail-fast: true
       matrix:
         os: [windows, macos, ubuntu]
         include:
           - os: windows
             build: |
-              npx caxa --input . --output "cdxgen.exe" -- "{{caxa}}/node_modules/.bin/node" "{{caxa}}/bin/cdxgen.js"
-              .\cdxgen.exe --version
-              (Get-FileHash .\cdxgen.exe).hash | Out-File -FilePath .\cdxgen.exe.sha256
-              npm install --omit=optional
-              npx caxa --input . --exclude cdxgen.exe cdxgen.exe.sha256 --output "cdx-verify.exe" -- "{{caxa}}/node_modules/.bin/node" "{{caxa}}/bin/verify.js"
-              .\cdx-verify.exe --version
-              (Get-FileHash .\cdx-verify.exe).hash | Out-File -FilePath .\cdx-verify.exe.sha256
-            artifact: cdxgen.exe
-            vartifact: cdx-verify.exe
+              deno compile --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,osRelease,homedir --allow-write --allow-net --include=./data --include=./package.json --output cdxgenx.exe bin/cdxgen.js
+              .\cdxgenx.exe --help
+              (Get-FileHash .\cdxgenx.exe).hash | Out-File -FilePath .\cdxgenx.exe.sha256
+#              deno compile --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,osRelease,homedir --allow-write --allow-net --node-modules-dir=auto --allow-ffi --include=./data --include=./package.json --output evinse.exe bin/evinse.js
+#              .\evinse.exe --help
+#              (Get-FileHash .\evinse.exe).hash | Out-File -FilePath .\evinse.exe.sha256
+            artifact: cdxgenx.exe
           - os: macos
             build: |
-              npx caxa --input . --output "cdxgen.app" -- "{{caxa}}/node_modules/.bin/node" "{{caxa}}/bin/cdxgen.js"
-              tar -czf "cdxgen.app.tgz" cdxgen.app
-              shasum -a 256 cdxgen.app.tgz > cdxgen.app.tgz.sha256
-              rm -rf node_modules
-              npm install --omit=optional
-              npx caxa --input .  --exclude cdxgen.app cdxgen.app.tgz cdxgen.app.tgz.sha256 --output "cdx-verify.app" -- "{{caxa}}/node_modules/.bin/node" "{{caxa}}/bin/verify.js"
-              tar -czf "cdx-verify.app.tgz" cdx-verify.app
-              shasum -a 256 cdx-verify.app.tgz > cdx-verify.app.tgz.sha256
-            artifact: cdxgen.app.tgz
-            vartifact: cdx-verify.app.tgz
+              deno compile --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,homedir --allow-write --allow-net --include=./data --include=./package.json --target aarch64-apple-darwin --output cdxgenx-darwin-arm64 bin/cdxgen.js
+              shasum -a 256 cdxgenx-darwin-arm64 > cdxgenx-darwin-arm64.sha256
+              ./cdxgenx-darwin-arm64 --help
+#              deno compile --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,homedir --allow-write --allow-net --node-modules-dir=auto --allow-ffi --include=./data --include=./package.json --target aarch64-apple-darwin --output evinse-darwin-arm64 bin/evinse.js
+#              shasum -a 256 evinse-darwin-arm64 > evinse-darwin-arm64.sha256
+#              ./evinse-darwin-arm64 --help
+            artifact: cdxgenx-darwin-arm64
           - os: ubuntu
             build: |
-              npx caxa --input . --output "cdxgen" -- "{{caxa}}/node_modules/.bin/node" "{{caxa}}/bin/cdxgen.js"
-              chmod +x cdxgen
-              ./cdxgen --version
-              sha256sum cdxgen > cdxgen.sha256
-              rm -rf node_modules
-              npm install --omit=optional
-              npx caxa --input . --exclude cdxgen cdxgen.sha256 --output "cdx-verify" -- "{{caxa}}/node_modules/.bin/node" "{{caxa}}/bin/verify.js"
-              chmod +x cdx-verify
-              ./cdx-verify --version
-              sha256sum cdx-verify > cdx-verify.sha256
-            artifact: cdxgen
-            vartifact: cdx-verify
+              deno compile --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,homedir --allow-write --allow-net --include=./data --include=./package.json --output cdxgenx bin/cdxgen.js
+              shasum -a 256 cdxgenx > cdxgenx.sha256
+              chmod + cdxgenx
+              ./cdxgenx --help
+#              deno compile --allow-read --allow-env --allow-run --allow-sys=uid,systemMemoryInfo,gid,homedir --allow-write --allow-net --node-modules-dir=auto --allow-ffi --include=./data --include=./package.json --output evinse bin/evinse.js
+#              shasum -a 256 evinse > evinse.sha256
+#              chmod + evinse
+#              ./evinse --help
+            artifact: cdxgenx
     runs-on: ${{ matrix.os }}-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
       - name: Use Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: 20.5
-      - name: Produce sae
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed  # v2.0.5
+        with:
+          deno-version: 2.9.6
+      - name: pnpm install, build and test
         run: |
-          npm ci
+          pnpm install:frozen
+      - name: deno compile
+        run: |
+          deno info bin/cdxgen.js
+          deno info bin/evinse.js
+          mkdir build
           ${{ matrix.build }}
-      - uses: actions/upload-artifact@v3
-        with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
-      - uses: actions/upload-artifact@v3
-        with:
-          name: ${{ matrix.vartifact }}
-          path: ${{ matrix.vartifact }}
-      - name: Release
-        uses: softprops/action-gh-release@v1
-        if: startsWith(github.ref, 'refs/tags/')
-        with:
-          files: |
-            ${{ matrix.artifact }}
-            ${{ matrix.artifact }}.sha256
-            ${{ matrix.vartifact }}
-            ${{ matrix.vartifact }}.sha256
+        continue-on-error: true

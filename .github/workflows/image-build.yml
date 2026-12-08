@@ -1,0 +1,1174 @@
+name: Image build
+
+# This workflow CAN NOT be called directly. It is currently used by:
+# - build-images.yml
+# - build-rolling-image.yml
+#
+# If any changes are made to this workflow, specifically with any inputs, make
+# sure to check/update the above workflows!
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        required: true
+        type: string
+      latest:
+        required: true
+        type: boolean
+    secrets:
+      SBOM_SIGN_PRIVATE_KEY:
+        description: "Private key for signing SBOMs"
+        required: true
+env:
+  NEXUS_ALPINE_REPO_PATH: /repository/alpine
+  NEXUS_COMPOSER_PATH: /repository/composer
+  NEXUS_DEBIAN_REPO_PATH: /repository/debian
+  NEXUS_DOTNETCLI_PATH: /repository/dotnetcli
+  NEXUS_GITHUB_PATH: /repository/github
+  NEXUS_GITHUB_RAW_PATH: /repository/github-raw-user-content
+  NEXUS_GOOGLE_PATH: /repository/google
+  NEXUS_NODEJS_PATH: /repository/nodejs
+  NEXUS_NPM_REPO_PATH: /repository/npm
+  NEXUS_NUGET_REPO_PATH: /repository/nuget
+  NEXUS_OPENSUSE_CODECS_REPO_PATH: /repository/opensuse-codecs
+  NEXUS_OPENSUSE_REPO_PATH: /repository/opensuse
+  NEXUS_PORT: 8081
+  NEXUS_PYPI_REPO_PATH: /repository/pypi
+  NEXUS_REDHAT_REPO_PATH: /repository/redhat
+  NEXUS_RUBY_LANG_PATH: /repository/ruby-lang
+  NEXUS_RUBYGEMS_REPO_PATH: /repository/rubygems
+  NEXUS_SDKMAN_PATH: /repository/sdkman
+  NEXUS_SERVER: 100.73.146.80
+  NEXUS_SUSE_MICROSOFT_REPO_PATH: /repository/suse-microsoft
+  NEXUS_SUSE_REPO_PATH: /repository/suse
+  NEXUS_SWIFT_PATH: /repository/swift
+  NEXUS_UBUNTU_REPO_PATH: /repository/ubuntu
+  REPO: ghcr.io
+  TAG: v13
+  TEAM: cdxgen
+
+
+# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token
+permissions: {}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      arm-runner: ${{ steps.image.outputs.arm-runner }}
+      build-arm: ${{ steps.image.outputs.build-arm }}
+      docker-args: ${{ steps.docker_args.outputs.value }}
+      dockerfile: ${{ steps.image.outputs.dockerfile }}
+      lang: ${{ steps.image.outputs.lang }}
+      lang-tag: ${{ steps.image.outputs.lang-tag }}
+      runner: ${{ steps.image.outputs.runner }}
+      slim: ${{ steps.image.outputs.slim }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Parse image configuration
+        id: image
+        shell: bash
+        env:
+          IMAGE_JSON: ${{ inputs.image }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          image = json.loads(os.environ["IMAGE_JSON"])
+          distro = image.get("distro", "bci")
+          lang = image["lang"]
+          runner = image.get("runner", "ubuntu-24.04")
+          arm_runner = "ubuntu-24.04-arm" if runner.startswith("ubuntu-") else runner
+          build_arm = "false" if image.get("skip-arm") else "true"
+          dockerfile = f"ci/images/{distro}/Dockerfile.{lang}" if image.get("distro") else f"ci/images/Dockerfile.{lang}"
+          slim = "true" if image.get("slim") else "false"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"arm-runner={arm_runner}\n")
+            output.write(f"build-arm={build_arm}\n")
+            output.write(f"dockerfile={dockerfile}\n")
+            output.write(f"lang={lang}\n")
+            output.write(f"lang-tag={lang.replace('.', '')}\n")
+            output.write(f"runner={runner}\n")
+            output.write(f"slim={slim}\n")
+          PY
+      - name: Setup tool versions
+        id: versions
+        shell: bash
+        run: |
+          cd .versions
+          cat >> "$GITHUB_OUTPUT" << EOF
+          docker-args<<VALUE
+          $(awk 'FNR==2 {print "\""toupper(FILENAME)"="$1"\""}' *)
+          VALUE
+          EOF
+      - name: Setup Nexus usage
+        id: nexus
+        if: ${{ steps.image.outputs.runner == 'macos-hosted' }}
+        shell: bash
+        run: |
+          NPM_REPO=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_NPM_REPO_PATH
+          echo -e "registry=$NPM_REPO\n@jsr:registry=$NPM_REPO" > .npmrc
+          cat >> "$GITHUB_OUTPUT" << EOF
+          docker-args<<VALUE
+          "ALPINE_REPO=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_ALPINE_REPO_PATH"
+          "COMPOSER_URL=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_COMPOSER_PATH"
+          "DEBIAN_REPO=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_DEBIAN_REPO_PATH"
+          "DOTNETCLI_URL=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_DOTNETCLI_PATH"
+          "GITHUB_RAW_URL=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_GITHUB_RAW_PATH"
+          "GITHUB_URL=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_GITHUB_PATH"
+          "GOOGLE_URL=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_GOOGLE_PATH"
+          "NODEJS_DIST_URL=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_NODEJS_PATH/dist"
+          "NPM_REPO=$NPM_REPO"
+          "NUGET_REPO=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_NUGET_REPO_PATH"
+          "PIP_CONFIG=[global]\nindex-url=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_PYPI_REPO_PATH/simple\ntrusted-host=$NEXUS_SERVER"
+          "REDHAT_REPO=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_REDHAT_REPO_PATH"
+          "RUBY_LANG_URL=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_RUBY_LANG_PATH"
+          "RUBYGEMS_REPO=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_RUBYGEMS_REPO_PATH"
+          "SDKMAN_URL=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_SDKMAN_PATH/2"
+          "SUSE_MICROSOFT_REPO=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_SUSE_MICROSOFT_REPO_PATH"
+          "SUSE_REPO=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_SUSE_REPO_PATH"
+          "SWIFT_URL=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_SWIFT_PATH"
+          "UBUNTU_REPO=http://$NEXUS_SERVER:$NEXUS_PORT$NEXUS_UBUNTU_REPO_PATH"
+          VALUE
+          EOF
+      - name: Combine Docker build arguments
+        id: docker_args
+        shell: bash
+        env:
+          NEXUS_DOCKER_ARGS: ${{ steps.nexus.outputs.docker-args }}
+          VERSIONS_DOCKER_ARGS: ${{ steps.versions.outputs.docker-args }}
+        run: |
+          cat >> "$GITHUB_OUTPUT" << EOF
+          value<<VALUE
+          $VERSIONS_DOCKER_ARGS
+          $NEXUS_DOCKER_ARGS
+          VALUE
+          EOF
+
+  build-amd64:
+    needs: prepare
+    runs-on: ${{ needs.prepare.outputs.runner }}
+    permissions:
+      packages: write
+    outputs:
+      base-image-uri: ${{ steps.image_uris.outputs.base-image-uri }}
+      cdxgen-master-image-uri: ${{ steps.image_uris.outputs.cdxgen-master-image-uri }}
+      cdxgen-tag-image-uri: ${{ steps.image_uris.outputs.cdxgen-tag-image-uri }}
+      slim-base-image-uri: ${{ steps.image_uris.outputs.slim-base-image-uri }}
+      slim-cdxgen-master-image-uri: ${{ steps.image_uris.outputs.slim-cdxgen-master-image-uri }}
+      slim-cdxgen-tag-image-uri: ${{ steps.image_uris.outputs.slim-cdxgen-tag-image-uri }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trim CI agent even more
+        run: |
+          chmod +x contrib/free_disk_space.sh
+          ./contrib/free_disk_space.sh
+      - name: Set up Docker BuildX
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: Login to the Container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (labels) for base image
+        id: base_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}
+            ${{ fromJSON(inputs.image).base-image.additional-image && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).base-image.additional-image) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Build base image (amd64)
+        id: build_base
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.base_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }},name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/amd64
+          target: base
+
+      - name: Extract metadata (labels) for slim base image
+        if: ${{ needs.prepare.outputs.slim == 'true' }}
+        id: slim_base_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}-slim
+            ${{ fromJSON(inputs.image).base-image.additional-image && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).base-image.additional-image) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Build slim base image (amd64)
+        if: ${{ needs.prepare.outputs.slim == 'true' }}
+        id: build_slim_base
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.slim_base_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}-slim,name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/amd64
+          target: base-slim
+
+      - name: Extract metadata (labels) for cdxgen image - master branch
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        id: cdxgen_master_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+            ${{ format('org.opencontainers.docker.cmd=docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t {0} -r /app --server', format('{0}/{1}/cdxgen{2}-{3}:{4}', env.REPO, env.TEAM, fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) || '', needs.prepare.outputs.lang-tag, env.TAG)) }}
+            ${{ format('org.opencontainers.image.description=Image with cdxgen SBOM generator for {0} apps', needs.prepare.outputs.lang) }}
+      - name: Build cdxgen image - master branch (amd64)
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        id: build_cdxgen_master
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.cdxgen_master_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }},name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/amd64
+          target: cdxgen
+
+      - name: Extract metadata (labels) for cdxgen image - tags
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        id: cdxgen_tag_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=raw,value=latest,enable=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Build cdxgen image - tags (amd64)
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        id: build_cdxgen_tag
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.cdxgen_tag_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }},name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/amd64
+          target: cdxgen
+
+      - name: Extract metadata (labels) for slim cdxgen image - master branch
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/heads/') }}
+        id: slim_cdxgen_master_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+            ${{ format('org.opencontainers.docker.cmd=docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t {0} -r /app --server', format('{0}/{1}/cdxgen{2}-{3}-slim:{4}', env.REPO, env.TEAM, fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) || '', needs.prepare.outputs.lang-tag, env.TAG)) }}
+            ${{ format('org.opencontainers.image.description=Image with cdxgen SBOM generator for {0} apps', needs.prepare.outputs.lang) }}
+      - name: Build slim cdxgen image - master branch (amd64)
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/heads/') }}
+        id: build_slim_cdxgen_master
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.slim_cdxgen_master_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim,name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/amd64
+          target: cdxgen
+
+      - name: Extract metadata (labels) for slim cdxgen image - tags
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/tags/') }}
+        id: slim_cdxgen_tag_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=raw,value=latest,enable=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Build slim cdxgen image - tags (amd64)
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/tags/') }}
+        id: build_slim_cdxgen_tag
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.slim_cdxgen_tag_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim,name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/amd64
+          target: cdxgen
+
+      - name: Record amd64 image URIs
+        id: image_uris
+        shell: bash
+        env:
+          BASE_DIGEST: ${{ steps.build_base.outputs.digest }}
+          BASE_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}
+          CDXGEN_MASTER_DIGEST: ${{ steps.build_cdxgen_master.outputs.digest }}
+          CDXGEN_MASTER_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+          CDXGEN_TAG_DIGEST: ${{ steps.build_cdxgen_tag.outputs.digest }}
+          CDXGEN_TAG_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+          SLIM_BASE_DIGEST: ${{ steps.build_slim_base.outputs.digest }}
+          SLIM_BASE_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}-slim
+          SLIM_CDXGEN_MASTER_DIGEST: ${{ steps.build_slim_cdxgen_master.outputs.digest }}
+          SLIM_CDXGEN_MASTER_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+          SLIM_CDXGEN_TAG_DIGEST: ${{ steps.build_slim_cdxgen_tag.outputs.digest }}
+          SLIM_CDXGEN_TAG_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+        run: |
+          emit_output() {
+            local name="$1"
+            local image="$2"
+            local digest="$3"
+            if [ -n "$digest" ]; then
+              echo "$name=$image@$digest" >> "$GITHUB_OUTPUT"
+            else
+              echo "$name=" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          emit_output "base-image-uri" "$BASE_IMAGE" "$BASE_DIGEST"
+          emit_output "cdxgen-master-image-uri" "$CDXGEN_MASTER_IMAGE" "$CDXGEN_MASTER_DIGEST"
+          emit_output "cdxgen-tag-image-uri" "$CDXGEN_TAG_IMAGE" "$CDXGEN_TAG_DIGEST"
+          emit_output "slim-base-image-uri" "$SLIM_BASE_IMAGE" "$SLIM_BASE_DIGEST"
+          emit_output "slim-cdxgen-master-image-uri" "$SLIM_CDXGEN_MASTER_IMAGE" "$SLIM_CDXGEN_MASTER_DIGEST"
+          emit_output "slim-cdxgen-tag-image-uri" "$SLIM_CDXGEN_TAG_IMAGE" "$SLIM_CDXGEN_TAG_DIGEST"
+
+  build-arm64:
+    if: ${{ needs.prepare.outputs.build-arm == 'true' }}
+    needs: prepare
+    runs-on: ${{ needs.prepare.outputs.arm-runner }}
+    permissions:
+      packages: write
+    outputs:
+      base-image-uri: ${{ steps.image_uris.outputs.base-image-uri }}
+      cdxgen-master-image-uri: ${{ steps.image_uris.outputs.cdxgen-master-image-uri }}
+      cdxgen-tag-image-uri: ${{ steps.image_uris.outputs.cdxgen-tag-image-uri }}
+      slim-base-image-uri: ${{ steps.image_uris.outputs.slim-base-image-uri }}
+      slim-cdxgen-master-image-uri: ${{ steps.image_uris.outputs.slim-cdxgen-master-image-uri }}
+      slim-cdxgen-tag-image-uri: ${{ steps.image_uris.outputs.slim-cdxgen-tag-image-uri }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trim CI agent even more
+        run: |
+          chmod +x contrib/free_disk_space.sh
+          ./contrib/free_disk_space.sh
+      - name: Set up Docker BuildX
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: Login to the Container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (labels) for base image
+        id: base_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}
+            ${{ fromJSON(inputs.image).base-image.additional-image && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).base-image.additional-image) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Build base image (arm64)
+        id: build_base
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.base_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }},name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/arm64
+          target: base
+
+      - name: Extract metadata (labels) for slim base image
+        if: ${{ needs.prepare.outputs.slim == 'true' }}
+        id: slim_base_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}-slim
+            ${{ fromJSON(inputs.image).base-image.additional-image && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).base-image.additional-image) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Build slim base image (arm64)
+        if: ${{ needs.prepare.outputs.slim == 'true' }}
+        id: build_slim_base
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.slim_base_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}-slim,name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/arm64
+          target: base-slim
+
+      - name: Extract metadata (labels) for cdxgen image - master branch
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        id: cdxgen_master_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+            ${{ format('org.opencontainers.docker.cmd=docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t {0} -r /app --server', format('{0}/{1}/cdxgen{2}-{3}:{4}', env.REPO, env.TEAM, fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) || '', needs.prepare.outputs.lang-tag, env.TAG)) }}
+            ${{ format('org.opencontainers.image.description=Image with cdxgen SBOM generator for {0} apps', needs.prepare.outputs.lang) }}
+      - name: Build cdxgen image - master branch (arm64)
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        id: build_cdxgen_master
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.cdxgen_master_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }},name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/arm64
+          target: cdxgen
+
+      - name: Extract metadata (labels) for cdxgen image - tags
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        id: cdxgen_tag_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=raw,value=latest,enable=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Build cdxgen image - tags (arm64)
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        id: build_cdxgen_tag
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.cdxgen_tag_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }},name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/arm64
+          target: cdxgen
+
+      - name: Extract metadata (labels) for slim cdxgen image - master branch
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/heads/') }}
+        id: slim_cdxgen_master_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+            ${{ format('org.opencontainers.docker.cmd=docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t {0} -r /app --server', format('{0}/{1}/cdxgen{2}-{3}-slim:{4}', env.REPO, env.TEAM, fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) || '', needs.prepare.outputs.lang-tag, env.TAG)) }}
+            ${{ format('org.opencontainers.image.description=Image with cdxgen SBOM generator for {0} apps', needs.prepare.outputs.lang) }}
+      - name: Build slim cdxgen image - master branch (arm64)
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/heads/') }}
+        id: build_slim_cdxgen_master
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.slim_cdxgen_master_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim,name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/arm64
+          target: cdxgen
+
+      - name: Extract metadata (labels) for slim cdxgen image - tags
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/tags/') }}
+        id: slim_cdxgen_tag_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=raw,value=latest,enable=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Build slim cdxgen image - tags (arm64)
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/tags/') }}
+        id: build_slim_cdxgen_tag
+        uses: $/.github/actions/build-docker-image
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          labels: ${{ steps.slim_cdxgen_tag_metadata.outputs.labels }}
+          output: type=image,name=${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim,name-canonical=true,push=true,push-by-digest=true
+          platforms: linux/arm64
+          target: cdxgen
+
+      - name: Record arm64 image URIs
+        id: image_uris
+        shell: bash
+        env:
+          BASE_DIGEST: ${{ steps.build_base.outputs.digest }}
+          BASE_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}
+          CDXGEN_MASTER_DIGEST: ${{ steps.build_cdxgen_master.outputs.digest }}
+          CDXGEN_MASTER_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+          CDXGEN_TAG_DIGEST: ${{ steps.build_cdxgen_tag.outputs.digest }}
+          CDXGEN_TAG_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+          SLIM_BASE_DIGEST: ${{ steps.build_slim_base.outputs.digest }}
+          SLIM_BASE_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}-slim
+          SLIM_CDXGEN_MASTER_DIGEST: ${{ steps.build_slim_cdxgen_master.outputs.digest }}
+          SLIM_CDXGEN_MASTER_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+          SLIM_CDXGEN_TAG_DIGEST: ${{ steps.build_slim_cdxgen_tag.outputs.digest }}
+          SLIM_CDXGEN_TAG_IMAGE: ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+        run: |
+          emit_output() {
+            local name="$1"
+            local image="$2"
+            local digest="$3"
+            if [ -n "$digest" ]; then
+              echo "$name=$image@$digest" >> "$GITHUB_OUTPUT"
+            else
+              echo "$name=" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          emit_output "base-image-uri" "$BASE_IMAGE" "$BASE_DIGEST"
+          emit_output "cdxgen-master-image-uri" "$CDXGEN_MASTER_IMAGE" "$CDXGEN_MASTER_DIGEST"
+          emit_output "cdxgen-tag-image-uri" "$CDXGEN_TAG_IMAGE" "$CDXGEN_TAG_DIGEST"
+          emit_output "slim-base-image-uri" "$SLIM_BASE_IMAGE" "$SLIM_BASE_DIGEST"
+          emit_output "slim-cdxgen-master-image-uri" "$SLIM_CDXGEN_MASTER_IMAGE" "$SLIM_CDXGEN_MASTER_DIGEST"
+          emit_output "slim-cdxgen-tag-image-uri" "$SLIM_CDXGEN_TAG_IMAGE" "$SLIM_CDXGEN_TAG_DIGEST"
+
+  merge:
+    if: ${{ always() && needs.build-amd64.result == 'success' && (needs.prepare.outputs.build-arm != 'true' || needs.build-arm64.result == 'success') }}
+    needs:
+      - prepare
+      - build-amd64
+      - build-arm64
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    outputs:
+      base-tags: ${{ steps.final_tags.outputs.base-tags }}
+      cdxgen-master-tags: ${{ steps.final_tags.outputs.cdxgen-master-tags }}
+      cdxgen-tag-tags: ${{ steps.final_tags.outputs.cdxgen-tag-tags }}
+      slim-base-tags: ${{ steps.final_tags.outputs.slim-base-tags }}
+      slim-cdxgen-master-tags: ${{ steps.final_tags.outputs.slim-cdxgen-master-tags }}
+      slim-cdxgen-tag-tags: ${{ steps.final_tags.outputs.slim-cdxgen-tag-tags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Login to the Container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata for base image
+        id: base_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}
+            ${{ fromJSON(inputs.image).base-image.additional-image && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).base-image.additional-image) || '' }}
+          # Reproduce the docker/metadata-action defaults (nightly on schedule,
+          # branch/tag refs, PRs) and additionally publish the rolling ${{ env.TAG }}
+          # alias on master/nightly builds so the base images carry an SBOM under
+          # the stable major-version tag. Release tag pushes already emit v* via
+          # the semver rules below.
+          tags: |
+            type=schedule,pattern=nightly
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=raw,value=${{ env.TAG }},enable=${{ startsWith(github.ref, 'refs/heads/') }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Resolve base image tags
+        id: resolve_base_tags
+        shell: bash
+        env:
+          METADATA_TAGS: ${{ steps.base_metadata.outputs.tags }}
+        run: |
+          delimiter="VALUE_${RANDOM}_$(date +%s%N)"
+          {
+            printf 'value<<%s\n' "$delimiter"
+            printf '%s\n' "$METADATA_TAGS"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+      - name: Merge base image manifest
+        id: merge_base
+        uses: int128/docker-manifest-create-action@3017ee3111145ac278bd27bf53b934f73def55af  # v2.31.0
+        with:
+          index-annotations: ${{ steps.base_metadata.outputs.labels }}
+          tags: ${{ steps.resolve_base_tags.outputs.value }}
+          sources: |
+            ${{ needs.build-amd64.outputs.base-image-uri }}
+            ${{ needs.prepare.outputs.build-arm == 'true' && needs.build-arm64.outputs.base-image-uri || '' }}
+
+      - name: Extract metadata for slim base image
+        if: ${{ needs.prepare.outputs.slim == 'true' }}
+        id: slim_base_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/${{ fromJSON(inputs.image).base-image.name || fromJSON(inputs.image).distro || 'bci' }}-${{ fromJSON(inputs.image).base-image.lang || needs.prepare.outputs.lang-tag }}-slim
+            ${{ fromJSON(inputs.image).base-image.additional-image && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).base-image.additional-image) || '' }}
+          # See the base image metadata step: keep the defaults and add the
+          # rolling ${{ env.TAG }} alias on master/nightly builds.
+          tags: |
+            type=schedule,pattern=nightly
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=raw,value=${{ env.TAG }},enable=${{ startsWith(github.ref, 'refs/heads/') }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Resolve slim base image tags
+        if: ${{ needs.prepare.outputs.slim == 'true' }}
+        id: resolve_slim_base_tags
+        shell: bash
+        env:
+          METADATA_TAGS: ${{ steps.slim_base_metadata.outputs.tags }}
+        run: |
+          delimiter="VALUE_${RANDOM}_$(date +%s%N)"
+          {
+            printf 'value<<%s\n' "$delimiter"
+            printf '%s\n' "$METADATA_TAGS"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+      - name: Merge slim base image manifest
+        if: ${{ needs.prepare.outputs.slim == 'true' }}
+        id: merge_slim_base
+        uses: int128/docker-manifest-create-action@3017ee3111145ac278bd27bf53b934f73def55af  # v2.31.0
+        with:
+          index-annotations: ${{ steps.slim_base_metadata.outputs.labels }}
+          tags: ${{ steps.resolve_slim_base_tags.outputs.value }}
+          sources: |
+            ${{ needs.build-amd64.outputs.slim-base-image-uri }}
+            ${{ needs.prepare.outputs.build-arm == 'true' && needs.build-arm64.outputs.slim-base-image-uri || '' }}
+
+      - name: Extract metadata for cdxgen image - master branch
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        id: cdxgen_master_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+            ${{ format('org.opencontainers.docker.cmd=docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t {0} -r /app --server', format('{0}/{1}/cdxgen{2}-{3}:{4}', env.REPO, env.TEAM, fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) || '', needs.prepare.outputs.lang-tag, env.TAG)) }}
+            ${{ format('org.opencontainers.image.description=Image with cdxgen SBOM generator for {0} apps', needs.prepare.outputs.lang) }}
+      - name: Resolve cdxgen image tags - master branch
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        id: resolve_cdxgen_master_tags
+        shell: bash
+        env:
+          METADATA_TAGS: ${{ steps.cdxgen_master_metadata.outputs.tags }}
+          PROVIDED_TAGS: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}:${{ env.TAG }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}:{3}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image, env.TAG) }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}:{3}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2, env.TAG) }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}:{3}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3, env.TAG) }}
+        run: |
+          final_tags="${PROVIDED_TAGS:-$METADATA_TAGS}"
+          delimiter="VALUE_${RANDOM}_$(date +%s%N)"
+          {
+            printf 'value<<%s\n' "$delimiter"
+            printf '%s\n' "$final_tags"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+      - name: Merge cdxgen image manifest - master branch
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        id: merge_cdxgen_master
+        uses: int128/docker-manifest-create-action@3017ee3111145ac278bd27bf53b934f73def55af  # v2.31.0
+        with:
+          index-annotations: ${{ steps.cdxgen_master_metadata.outputs.labels }}
+          tags: ${{ steps.resolve_cdxgen_master_tags.outputs.value }}
+          sources: |
+            ${{ needs.build-amd64.outputs.cdxgen-master-image-uri }}
+            ${{ needs.prepare.outputs.build-arm == 'true' && needs.build-arm64.outputs.cdxgen-master-image-uri || '' }}
+      # The published image must reach every tool cdxgen execs for a non-root
+      # user; a toolchain left in the root user's home directory fails this
+      # run and with it the build.
+      - name: Smoke test the published image as non-root - master branch
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        shell: bash
+        env:
+          IMAGE_TAGS: ${{ steps.resolve_cdxgen_master_tags.outputs.value }}
+        run: |
+          image_tag="$(head -n1 <<<"$IMAGE_TAGS")"
+          docker pull "$image_tag"
+          docker run --rm --user 1000:1000 --cap-drop=ALL -e HOME=/tmp "$image_tag" --version
+
+      - name: Extract metadata for cdxgen image - tags
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        id: cdxgen_tag_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=raw,value=latest,enable=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Resolve cdxgen image tags - release tags
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        id: resolve_cdxgen_tag_tags
+        shell: bash
+        env:
+          METADATA_TAGS: ${{ steps.cdxgen_tag_metadata.outputs.tags }}
+        run: |
+          delimiter="VALUE_${RANDOM}_$(date +%s%N)"
+          {
+            printf 'value<<%s\n' "$delimiter"
+            printf '%s\n' "$METADATA_TAGS"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+      - name: Merge cdxgen image manifest - release tags
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        id: merge_cdxgen_tag
+        uses: int128/docker-manifest-create-action@3017ee3111145ac278bd27bf53b934f73def55af  # v2.31.0
+        with:
+          index-annotations: ${{ steps.cdxgen_tag_metadata.outputs.labels }}
+          tags: ${{ steps.resolve_cdxgen_tag_tags.outputs.value }}
+          sources: |
+            ${{ needs.build-amd64.outputs.cdxgen-tag-image-uri }}
+            ${{ needs.prepare.outputs.build-arm == 'true' && needs.build-arm64.outputs.cdxgen-tag-image-uri || '' }}
+      - name: Smoke test the published image as non-root - release tags
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        shell: bash
+        env:
+          IMAGE_TAGS: ${{ steps.resolve_cdxgen_tag_tags.outputs.value }}
+        run: |
+          image_tag="$(head -n1 <<<"$IMAGE_TAGS")"
+          docker pull "$image_tag"
+          docker run --rm --user 1000:1000 --cap-drop=ALL -e HOME=/tmp "$image_tag" --version
+
+      - name: Extract metadata for slim cdxgen image - master branch
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/heads/') }}
+        id: slim_cdxgen_master_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          flavor: latest=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+            ${{ format('org.opencontainers.docker.cmd=docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t {0} -r /app --server', format('{0}/{1}/cdxgen{2}-{3}-slim:{4}', env.REPO, env.TEAM, fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) || '', needs.prepare.outputs.lang-tag, env.TAG)) }}
+            ${{ format('org.opencontainers.image.description=Image with cdxgen SBOM generator for {0} apps', needs.prepare.outputs.lang) }}
+      - name: Resolve slim cdxgen image tags - master branch
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/heads/') }}
+        id: resolve_slim_cdxgen_master_tags
+        shell: bash
+        env:
+          METADATA_TAGS: ${{ steps.slim_cdxgen_master_metadata.outputs.tags }}
+          PROVIDED_TAGS: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim:${{ env.TAG }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}-slim:{3}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image, env.TAG) }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}-slim:{3}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2, env.TAG) }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}-slim:{3}', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3, env.TAG) }}
+        run: |
+          final_tags="${PROVIDED_TAGS:-$METADATA_TAGS}"
+          delimiter="VALUE_${RANDOM}_$(date +%s%N)"
+          {
+            printf 'value<<%s\n' "$delimiter"
+            printf '%s\n' "$final_tags"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+      - name: Merge slim cdxgen image manifest - master branch
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/heads/') }}
+        id: merge_slim_cdxgen_master
+        uses: int128/docker-manifest-create-action@3017ee3111145ac278bd27bf53b934f73def55af  # v2.31.0
+        with:
+          index-annotations: ${{ steps.slim_cdxgen_master_metadata.outputs.labels }}
+          tags: ${{ steps.resolve_slim_cdxgen_master_tags.outputs.value }}
+          sources: |
+            ${{ needs.build-amd64.outputs.slim-cdxgen-master-image-uri }}
+            ${{ needs.prepare.outputs.build-arm == 'true' && needs.build-arm64.outputs.slim-cdxgen-master-image-uri || '' }}
+
+      - name: Extract metadata for slim cdxgen image - tags
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/tags/') }}
+        id: slim_cdxgen_tag_metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+            type=raw,value=latest,enable=${{ inputs.latest }}
+          images: |
+            ${{ env.REPO }}/${{ env.TEAM }}/cdxgen${{ fromJSON(inputs.image).distro && format('-{0}', fromJSON(inputs.image).distro) }}-${{ needs.prepare.outputs.lang-tag }}-slim
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image2 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image2) || '' }}
+            ${{ fromJSON(inputs.image).cdxgen-image.additional-image3 && format('{0}/{1}/{2}-slim', env.REPO, env.TEAM, fromJSON(inputs.image).cdxgen-image.additional-image3) || '' }}
+          labels: |
+            org.opencontainers.image.authors=Team AppThreat <cloud@appthreat.com>
+            org.opencontainers.image.vendor=CycloneDX
+      - name: Resolve slim cdxgen image tags - release tags
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/tags/') }}
+        id: resolve_slim_cdxgen_tag_tags
+        shell: bash
+        env:
+          METADATA_TAGS: ${{ steps.slim_cdxgen_tag_metadata.outputs.tags }}
+        run: |
+          delimiter="VALUE_${RANDOM}_$(date +%s%N)"
+          {
+            printf 'value<<%s\n' "$delimiter"
+            printf '%s\n' "$METADATA_TAGS"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+      - name: Merge slim cdxgen image manifest - release tags
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/tags/') }}
+        id: merge_slim_cdxgen_tag
+        uses: int128/docker-manifest-create-action@3017ee3111145ac278bd27bf53b934f73def55af  # v2.31.0
+        with:
+          index-annotations: ${{ steps.slim_cdxgen_tag_metadata.outputs.labels }}
+          tags: ${{ steps.resolve_slim_cdxgen_tag_tags.outputs.value }}
+          sources: |
+            ${{ needs.build-amd64.outputs.slim-cdxgen-tag-image-uri }}
+            ${{ needs.prepare.outputs.build-arm == 'true' && needs.build-arm64.outputs.slim-cdxgen-tag-image-uri || '' }}
+
+      - name: Record final tag sets
+        id: final_tags
+        shell: bash
+        env:
+          BASE_TAGS: ${{ steps.resolve_base_tags.outputs.value }}
+          CDXGEN_MASTER_TAGS: ${{ steps.resolve_cdxgen_master_tags.outputs.value }}
+          CDXGEN_TAG_TAGS: ${{ steps.resolve_cdxgen_tag_tags.outputs.value }}
+          SLIM_BASE_TAGS: ${{ steps.resolve_slim_base_tags.outputs.value }}
+          SLIM_CDXGEN_MASTER_TAGS: ${{ steps.resolve_slim_cdxgen_master_tags.outputs.value }}
+          SLIM_CDXGEN_TAG_TAGS: ${{ steps.resolve_slim_cdxgen_tag_tags.outputs.value }}
+        run: |
+          emit_multiline_output() {
+            local name="$1"
+            local value="$2"
+            local delimiter="VALUE_${name}_${RANDOM}_$(date +%s%N)"
+            {
+              printf '%s<<%s\n' "$name" "$delimiter"
+              printf '%s\n' "$value"
+              printf '%s\n' "$delimiter"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          emit_multiline_output "base-tags" "$BASE_TAGS"
+          emit_multiline_output "cdxgen-master-tags" "$CDXGEN_MASTER_TAGS"
+          emit_multiline_output "cdxgen-tag-tags" "$CDXGEN_TAG_TAGS"
+          emit_multiline_output "slim-base-tags" "$SLIM_BASE_TAGS"
+          emit_multiline_output "slim-cdxgen-master-tags" "$SLIM_CDXGEN_MASTER_TAGS"
+          emit_multiline_output "slim-cdxgen-tag-tags" "$SLIM_CDXGEN_TAG_TAGS"
+
+  sbom-amd64:
+    if: ${{ always() && needs.merge.result == 'success' }}
+    needs:
+      - prepare
+      - merge
+    runs-on: ${{ needs.prepare.outputs.runner }}
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trim CI agent even more
+        run: |
+          chmod +x contrib/free_disk_space.sh
+          ./contrib/free_disk_space.sh
+      - name: Set up Docker BuildX
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: Install project dependencies
+        run: |
+          pnpm install:frozen
+          mkdir -p $RUNNER_TEMP/cdxgen-sboms
+      - name: Login to the Container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate and attach SBOM for base image (amd64)
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/amd64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.base-tags }}
+          target: base
+      - name: Generate and attach SBOM for slim base image (amd64)
+        if: ${{ needs.prepare.outputs.slim == 'true' }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/amd64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.slim-base-tags }}
+          target: base-slim
+      - name: Generate and attach SBOM for cdxgen image - master branch (amd64)
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/amd64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.cdxgen-master-tags }}
+          target: cdxgen
+      - name: Generate and attach SBOM for cdxgen image - release tags (amd64)
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/amd64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.cdxgen-tag-tags }}
+          target: cdxgen
+      - name: Generate and attach SBOM for slim cdxgen image - master branch (amd64)
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/heads/') }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/amd64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.slim-cdxgen-master-tags }}
+          target: cdxgen
+      - name: Generate and attach SBOM for slim cdxgen image - release tags (amd64)
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/tags/') }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/amd64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.slim-cdxgen-tag-tags }}
+          target: cdxgen
+
+  sbom-arm64:
+    if: ${{ always() && needs.prepare.outputs.build-arm == 'true' && needs.merge.result == 'success' }}
+    needs:
+      - prepare
+      - merge
+    runs-on: ${{ needs.prepare.outputs.arm-runner }}
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trim CI agent even more
+        run: |
+          chmod +x contrib/free_disk_space.sh
+          ./contrib/free_disk_space.sh
+      - name: Set up Docker BuildX
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: Install project dependencies
+        run: |
+          pnpm install:frozen
+          mkdir -p $RUNNER_TEMP/cdxgen-sboms
+      - name: Login to the Container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate and attach SBOM for base image (arm64)
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/arm64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.base-tags }}
+          target: base
+      - name: Generate and attach SBOM for slim base image (arm64)
+        if: ${{ needs.prepare.outputs.slim == 'true' }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/arm64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.slim-base-tags }}
+          target: base-slim
+      - name: Generate and attach SBOM for cdxgen image - master branch (arm64)
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/arm64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.cdxgen-master-tags }}
+          target: cdxgen
+      - name: Generate and attach SBOM for cdxgen image - release tags (arm64)
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/arm64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.cdxgen-tag-tags }}
+          target: cdxgen
+      - name: Generate and attach SBOM for slim cdxgen image - master branch (arm64)
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/heads/') }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/arm64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.slim-cdxgen-master-tags }}
+          target: cdxgen
+      - name: Generate and attach SBOM for slim cdxgen image - release tags (arm64)
+        if: ${{ needs.prepare.outputs.slim == 'true' && startsWith(github.ref, 'refs/tags/') }}
+        uses: $/.github/actions/generate-attach-sbom
+        with:
+          dockerfile: ${{ needs.prepare.outputs.dockerfile }}
+          docker-args: |
+            IMAGE_TYPE=-slim
+            ${{ needs.prepare.outputs.docker-args }}
+          platform: linux/arm64
+          signing-key: ${{ secrets.SBOM_SIGN_PRIVATE_KEY }}
+          tags: ${{ needs.merge.outputs.slim-cdxgen-tag-tags }}
+          target: cdxgen

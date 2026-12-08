@@ -17,9 +17,7 @@
       "Apache Public License 2.0",
       "Apache Software License - Version 2.0",
       "The Apache License, Version 2.0",
-      "BSD or Apache License, Version 2.0",
       "Apache Software License",
-      "Apache-2.0 OR MIT",
       "Apache2.0",
       "apache-2-0",
       "APL2",
@@ -33,12 +31,7 @@
   {
     "exp": "0BSD",
     "names": [
-      "Zero-Clause BSD",
-      "BSD",
-      "BSD License",
-      "BSD-like",
-      "new BSD License",
-      "new BSD"
+      "Zero-Clause BSD"
     ]
   },
   {
@@ -70,7 +63,9 @@
       "Revised BSD License",
       "The New BSD License",
       "BSD (3-clause)",
-      "3-Clause BSD License"
+      "3-Clause BSD License",
+      "new BSD",
+      "new BSD License"
     ]
   },
   {
@@ -174,7 +169,8 @@
       "GNU Lesser General Public License",
       "GNU Lesser General Public License Version 2.1",
       "GNU Lesser General Public License Version 2.1, February 1999",
-      "GNU Library or Lesser General Public License (LGPL) V2.1"
+      "GNU Library or Lesser General Public License (LGPL) V2.1",
+      "GNU Library or Lesser General Public License (LGPL)"
     ]
   },
   {
@@ -192,10 +188,13 @@
       "LGPL v3.0",
       "LGPL-3.0",
       "LGPL3.0",
+      "LGPL 3",
       "GNU Lesser General Public License (LGPL), version 3",
       "GNU Lesser General Public License (LGPL), version 3.0",
       "GNU Lesser General Public License v3.0",
-      "GNU Lesser General Public License (LGPL), Version 3"
+      "GNU Lesser General Public License (LGPL), Version 3",
+      "GNU Lesser General Public License v3 (LGPLv3)",
+      "LGPL v3"
     ]
   },
   {
@@ -203,8 +202,14 @@
     "names": [
       "GNU Lesser General Public License (LGPL), version 3 or later",
       "GNU Lesser General Public License (LGPL), version 3.0 or later",
-      "GNU Lesser General Public License v3.0 or later"
+      "GNU Lesser General Public License v3.0 or later",
+      "GNU Lesser General Public License v3 or later (LGPLv3+)",
+      "LGPLv3+"
     ]
+  },
+  {
+    "exp": "GPL-1.0-only",
+    "names": ["GNU General Public License (GPL)"]
   },
   {
     "exp": "GPL-2.0-only",
@@ -217,7 +222,8 @@
       "GNU General Public License v2.0",
       "GNU General Public License Version 2",
       "GNU General Public License, version 2",
-      "GNU General Public License as published by the Free Software Foundation; version 2."
+      "GNU General Public License as published by the Free Software Foundation; version 2.",
+      "GNU General Public License v2 (GPLv2)"
     ]
   },
   {
@@ -229,7 +235,8 @@
       "GNU General Public License v2.0 or later",
       "GNU General Public License as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later version",
       "GNU GPLv2 or any later version",
-      "GPLv2+"
+      "GPLv2+",
+      "GNU General Public License v2 or later (GPLv2+)"
     ]
   },
   {
@@ -251,7 +258,8 @@
       "GNU General Public License v3.0",
       "GNU General Public License as published by the Free Software Foundation, version 3.",
       "GPL-3",
-      "GPL-3.0"
+      "GPL-3.0",
+      "GNU GPL 3"
     ]
   },
   {
@@ -273,6 +281,10 @@
       "GNU Affero General Public License v3",
       "GNU Affero General Public License v3.0"
     ]
+  },
+  {
+    "exp": "MIT-0",
+    "names": ["MIT No Attribution License (MIT-0)", "MIT No Attribution"]
   },
   {
     "exp": "MIT",

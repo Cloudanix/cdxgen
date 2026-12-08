@@ -1,0 +1,23 @@
+# npm-release.yml passes the cdxgen image it has just built in the same run, by
+# digest, so a secure image always carries the same cdxgen and Node.js as the
+# image it is tagged alongside. The default only serves local builds.
+ARG BASE_IMAGE=ghcr.io/cdxgen/cdxgen:master@sha256:b93020a7f0410ebad9a2e9ee225694c8f312e1fe5c99c0a07ba4b77441950d23
+FROM ${BASE_IMAGE}
+
+LABEL maintainer="cyclonedx" \
+      org.opencontainers.image.authors="Prabhu Subramanian <prabhu@appthreat.com>" \
+      org.opencontainers.image.source="https://github.com/cdxgen/cdxgen" \
+      org.opencontainers.image.url="https://github.com/cdxgen/cdxgen" \
+      org.opencontainers.image.version="latest" \
+      org.opencontainers.image.vendor="cyclonedx" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.title="cdxgen" \
+      org.opencontainers.image.description="Container image for cdxgen SBOM generator packing latest build tools with secure defaults." \
+      org.opencontainers.docker.cmd="docker run --rm -v /tmp:/tmp -p 9090:9090 -v $(pwd):/app:rw -t ghcr.io/cdxgen/cdxgen-secure -r /app --server"
+
+ENV NODE_OPTIONS='--permission --allow-fs-read="/app/*" --allow-fs-read="/opt/*" --allow-fs-read="/home/cyclonedx/*" --allow-fs-read="/tmp/cdxgen-temp/*" --allow-fs-write="/tmp/cdxgen-temp/*" --allow-fs-write="/app/*.json" --allow-child-process --trace-warnings' \
+    CDXGEN_SECURE_MODE=true \
+    COMPOSER_ALLOW_SUPERUSER=0
+USER cyclonedx
+WORKDIR /app
+ENTRYPOINT ["cdxgen"]

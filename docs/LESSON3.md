@@ -8,8 +8,7 @@ In this lesson, we will learn about signing and attaching a signed SBOM to a con
 
 Ensure the following tools are installed.
 
-- ORAS [CLI](https://oras.land/docs/installation)
-- Node.js > 18
+- Node.js >= 24
 - docker or podman
 
 Additionally, you need to have access to a container registry to push the image.
@@ -19,7 +18,7 @@ Additionally, you need to have access to a container registry to push the image.
 Install cdxgen
 
 ```shell
-sudo npm install -g @cyclonedx/cdxgen
+sudo npm install -g @cdxgen/cdxgen
 ```
 
 ### Create and Build a container image
@@ -40,7 +39,19 @@ docker push docker.io/<repo>/sign-test:latest
 ### Create an SBOM with cdxgen
 
 ```shell
-cdxgen --generate-key-and-sign -t docker -o bom.json docker.io/<repo>/sign-test:latest
-oras attach --artifact-type sbom/cyclonedx docker.io/<repo>/sign-test:latest ./bom.json:application/json
-oras discover -o tree docker.io/<repo>/sign-test:latest
+# Generate an SBOM
+cdxgen -t docker -o bom.json docker.io/<repo>/sign-test:latest
+
+# Generate a private key for signing
+openssl genpkey -algorithm RSA -out private.key -pkeyopt rsa_keygen_bits:2048
+
+# Sign the SBOM and attach it natively to the OCI image
+cdx-sign --input bom.json --private-key private.key --attach docker.io/<repo>/sign-test:latest
+```
+
+To download and validate the SBOM attachment from the OCI image natively, use the `cdx-validate` or `cdx-verify` command directly with the image reference. `cdxgen` handles the OCI referrers API and fallback tags automatically.
+
+```shell
+# Pull the attached SBOM and validate it
+cdx-validate -i docker.io/<repo>/sign-test:latest
 ```

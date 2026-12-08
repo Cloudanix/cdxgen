@@ -1,0 +1,51 @@
+name: License policy
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/license-policy.yml'
+      - 'contrib/license-policy.yml'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+  push:
+    branches:
+      - master
+      - release/*
+    paths:
+      - '.github/workflows/license-policy.yml'
+      - 'contrib/license-policy.yml'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  license-policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Install dependencies
+        run: pnpm install --config.strict-dep-builds=true
+        env:
+          CI: true
+      - name: Enforce license policy (disallow GPL-family licenses)
+        # cdxgen annotates each component with a cdx:license:complianceAlert
+        # property; --fail-on-error aborts with a non-zero exit code when any
+        # component resolves to a prohibited (error-level) license.
+        run: |
+          node bin/cdxgen.js -t js -o bom.json \
+            --license-policy contrib/license-policy.yml \
+            --fail-on-error \
+            --no-recurse .
+        env:
+          CI: true
+          CDXGEN_LICENSE_ENRICH: "true"

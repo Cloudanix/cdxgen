@@ -1,22 +1,73 @@
 #!/usr/bin/env node
 
-import repl from "node:repl";
-import jsonata from "jsonata";
-import fs from "node:fs";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
-import { homedir, tmpdir } from "node:os";
 import process from "node:process";
+import repl from "node:repl";
 
-import { createBom } from "../index.js";
-import { validateBom } from "../validator.js";
+import jsonata from "jsonata";
+
+import { applyOperatorToolingChoice } from "../lib/cli/cliOptions.js";
+import { createBom } from "../lib/cli/index.js";
+import { readEnvironmentVariable } from "../lib/core/activity.js";
+import { isSecureModeActive } from "../lib/core/projectTooling.js";
 import {
+  getTmpDir,
+  isDryRun,
+  safeExistsSync,
+  safeMkdirSync,
+  safeMkdtempSync,
+  safeWriteSync,
+} from "../lib/ecosystems/utils.js";
+import { isSpdxJsonLd } from "../lib/inventory/bomUtils.js";
+import {
+  formatReadLossNotice,
+  loadBomForAnalysis,
+  renderCycloneDx20,
+  thoughtLogReadLosses,
+} from "../lib/inventory/cyclonedx20.js";
+import {
+  printAiBomDatasets,
+  printAiBomInsights,
+  printAiBomPedigree,
+  printAiBomVariants,
   printCallStack,
+  printCertificateChain,
+  printCertificatesTable,
+  printDependencyTree,
+  printFormulation,
   printOccurrences,
   printOSTable,
+  printPqcMigrationTable,
+  printServices,
+  printSummary,
   printTable,
-  printDependencyTree,
-  printServices
-} from "../display.js";
+  printVulnerabilities,
+} from "../lib/inventory/display.js";
+import {
+  formatHbomHardwareClassSummary,
+  getHbomSummary,
+  isHbomLikeBom,
+} from "../lib/inventory/hbomAnalysis.js";
+import {
+  getPropertyValue,
+  getSourceDerivedCryptoComponents,
+  getUnpackagedExecutableComponents,
+  getUnpackagedSharedLibraryComponents,
+} from "../lib/inventory/inventoryStats.js";
+import {
+  importProtobomModule,
+  isProtoBomPath,
+} from "../lib/inventory/protobomLoader.js";
+import {
+  getProvenanceComponents,
+  getTrustedComponents,
+} from "../lib/inventory/provenanceUtils.js";
+import { toCycloneDxLikeBom } from "../lib/inventory/spdxUtils.js";
+import { table } from "../lib/inventory/table.js";
+import { getBomWithOras } from "../lib/managers/oci.js";
+import { validateBom } from "../lib/validator/bomValidator.js";
 
 const options = {
   useColors: true,
@@ -24,7 +75,7 @@ const options = {
   preview: true,
   prompt: "cdx ↝ ",
   ignoreUndefined: true,
-  useGlobal: true
+  useGlobal: true,
 };
 
 // Use canonical terminal settings to support custom readlines
@@ -41,96 +92,1109 @@ const cdxArt = `
 
 console.log(cdxArt);
 
-// The current sbom is stored here
-let sbom = undefined;
+if (readEnvironmentVariable("CDXGEN_NODE_OPTIONS")) {
+  process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS || ""} ${process.env.CDXGEN_NODE_OPTIONS}`;
+}
 
-let historyFile = undefined;
+// The current sbom is stored here
+let sbom;
+// For an imported CycloneDX 2.0 document, `sbom` holds the 1.x-shaped model
+// the pivots read. `sbomIs20` says the BOM is a 2.0 one, so .validate and
+// .save work with 2.0 documents; `importedBom20` keeps the document as read
+// until .update changes the model.
+let sbomIs20 = false;
+let importedBom20;
+
+/** The current BOM as a document: the 2.0 one for a 2.0 import. */
+const getBomDocument = () => {
+  if (!sbomIs20) {
+    return sbom;
+  }
+  return importedBom20 ?? renderCycloneDx20(sbom);
+};
+const getInteractiveBom = () => toCycloneDxLikeBom(sbom);
+
+function getContainerRegistryHost(reference) {
+  const trimmedReference = `${reference || ""}`.trim().toLowerCase();
+  if (!trimmedReference) {
+    return undefined;
+  }
+  const slashIndex = trimmedReference.indexOf("/");
+  if (slashIndex <= 0) {
+    return undefined;
+  }
+  return trimmedReference.slice(0, slashIndex).replace(/:\d+$/, "");
+}
+
+function isSupportedSbomRegistryReference(reference) {
+  const registryHost = getContainerRegistryHost(reference);
+  return registryHost === "ghcr.io" || registryHost === "docker.io";
+}
+
+function unescapeAnnotationText(value) {
+  return String(value || "")
+    .replace(/<br>/g, "\n")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/\\([\\`*_{}\[\]()#+!|])/g, "$1")
+    .trim();
+}
+
+function parseAnnotationProperties(text) {
+  const properties = {};
+  const lines = String(text || "").split(/\r?\n/);
+  let foundHeader = false;
+  for (const line of lines) {
+    if (!line.startsWith("|")) {
+      continue;
+    }
+    const cells = line
+      .split("|")
+      .slice(1, -1)
+      .map((cell) => cell.trim());
+    if (cells.length < 2) {
+      continue;
+    }
+    if (cells[0] === "Property" && cells[1] === "Value") {
+      foundHeader = true;
+      continue;
+    }
+    if (
+      foundHeader &&
+      /^-+$/.test(cells[0].replace(/\s/g, "")) &&
+      /^-+$/.test(cells[1].replace(/\s/g, ""))
+    ) {
+      continue;
+    }
+    if (!foundHeader) {
+      continue;
+    }
+    properties[unescapeAnnotationText(cells[0])] = unescapeAnnotationText(
+      cells[1],
+    );
+  }
+  return properties;
+}
+
+function getAuditAnnotations() {
+  return (sbom?.annotations || [])
+    .map((annotation) => {
+      const properties = parseAnnotationProperties(annotation?.text);
+      return {
+        firstLine: unescapeAnnotationText(
+          String(annotation?.text || "").split(/\r?\n/, 1)[0],
+        ),
+        properties,
+        raw: annotation,
+      };
+    })
+    .filter(
+      (annotation) =>
+        Object.keys(annotation.properties).some((key) =>
+          key.startsWith("cdx:audit:"),
+        ) || annotation.firstLine.includes("cdx:audit:"),
+    );
+}
+
+function printAuditTable(title, rows) {
+  if (rows.length <= 1) {
+    return;
+  }
+  console.log(
+    table(rows, {
+      header: {
+        alignment: "center",
+        content: title,
+      },
+    }),
+  );
+}
+
+function printKeyValueTable(title, entries) {
+  const rows = [["Field", "Value"]];
+  entries.forEach(([field, value]) => {
+    if (value === undefined || value === null || value === "") {
+      return;
+    }
+    rows.push([field, `${value}`]);
+  });
+  printAuditTable(title, rows);
+}
+
+function isLikelyObom(bom) {
+  return Boolean(
+    bom?.components?.some((comp) =>
+      comp?.properties?.some((prop) => prop?.name === "cdx:osquery:category"),
+    ),
+  );
+}
+
+function isLikelyHbom(bom) {
+  return isHbomLikeBom(bom);
+}
+
+function isLikelyCargoBom(bom) {
+  const formulation = Array.isArray(bom?.formulation)
+    ? bom.formulation
+    : bom?.formulation
+      ? [bom.formulation]
+      : [];
+  return Boolean(
+    bom?.components?.some((component) =>
+      component?.purl?.startsWith("pkg:cargo/"),
+    ) ||
+      formulation.some((entry) =>
+        entry?.components?.some(
+          (component) =>
+            getPropertyValue(component, "cdx:rust:buildTool") === "cargo",
+        ),
+      ),
+  );
+}
+
+function isLikelyActionsLockBom(bom) {
+  return Boolean(
+    bom?.components?.some(
+      (component) =>
+        Boolean(getPropertyValue(component, "cdx:github:lock:commit")) ||
+        Boolean(getPropertyValue(component, "cdx:github:action:isLocked")),
+    ),
+  );
+}
+
+function hasGolemProperties(component) {
+  return Boolean(
+    component?.properties?.some((property) =>
+      property?.name?.startsWith("cdx:golem:"),
+    ),
+  );
+}
+
+// The property prefix each memory-safety analyzer puts its finding evidence
+// under, so the unsafe-hotspot view reads a BOM any of the three tools
+// enriched.
+const MEMORY_SAFETY_PROPERTY_PREFIXES = [
+  "cdx:rusi:memorySafety:",
+  "cdx:golem:memorySafety:",
+  "cdx:kosi:memorySafety:",
+];
+
+function hasMemorySafetyProperties(component) {
+  return Boolean(
+    component?.properties?.some((property) =>
+      MEMORY_SAFETY_PROPERTY_PREFIXES.some((prefix) =>
+        property?.name?.startsWith(prefix),
+      ),
+    ),
+  );
+}
+
+function getMemorySafetyComponents(bom) {
+  const candidates = [bom?.metadata?.component, ...(bom?.components || [])];
+  const seen = new Set();
+  const out = [];
+  for (const component of candidates) {
+    if (!hasMemorySafetyProperties(component)) {
+      continue;
+    }
+    const key =
+      component["bom-ref"] ||
+      component.purl ||
+      `${component.name || ""}@${component.version || ""}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    out.push(component);
+  }
+  return out;
+}
+
+function isLikelyGolemBom(bom) {
+  return Boolean(
+    hasGolemProperties(bom?.metadata?.component) ||
+      bom?.components?.some((component) => hasGolemProperties(component)),
+  );
+}
+
+function getGolemComponents(bom) {
+  return (bom?.components || []).filter((component) =>
+    hasGolemProperties(component),
+  );
+}
+
+function getGolemHotspotComponents(bom) {
+  return getGolemComponents(bom).filter((component) => {
+    const cgoRiskCategories = getPropertyValue(
+      component,
+      "cdx:golem:cgo:riskCategories",
+    );
+    return (
+      Boolean(
+        getPropertyValue(component, "cdx:golem:securitySignalSeverity"),
+      ) ||
+      getPropertyValue(component, "cdx:golem:localReplacement") === "true" ||
+      getPropertyValue(component, "cdx:golem:privateModuleCandidate") ===
+        "true" ||
+      getPropertyValue(component, "cdx:golem:vendored") === "true" ||
+      // A cgo risk category beyond the informational module-path one means
+      // the component's build inputs are refused, escape the package, sit in
+      // hand-written compiler directives, or are not valid objects.
+      (Boolean(cgoRiskCategories) && cgoRiskCategories !== "module-path")
+    );
+  });
+}
+
+function getGolemCoverageComponents(bom) {
+  return getGolemComponents(bom).filter(
+    (component) =>
+      Boolean(getPropertyValue(component, "cdx:golem:usageScopes")) ||
+      Boolean(
+        getPropertyValue(component, "cdx:golem:occurrenceEvidenceKinds"),
+      ) ||
+      component?.evidence?.occurrences?.length ||
+      component?.evidence?.callstack?.frames?.length,
+  );
+}
+
+function getCargoHotspotComponents(bom) {
+  return (bom?.components || []).filter(
+    (component) =>
+      component?.purl?.startsWith("pkg:cargo/") &&
+      (getPropertyValue(component, "cdx:cargo:yanked") === "true" ||
+        Boolean(getPropertyValue(component, "cdx:cargo:git")) ||
+        Boolean(getPropertyValue(component, "cdx:cargo:path")) ||
+        getPropertyValue(component, "cdx:cargo:dependencyKind") === "build" ||
+        getPropertyValue(component, "cdx:cargo:workspaceDependencyResolved") ===
+          "true" ||
+        Boolean(getPropertyValue(component, "cdx:cargo:target"))),
+  );
+}
+
+function getCargoWorkflowComponents(bom) {
+  return (bom?.components || []).filter(
+    (component) =>
+      getPropertyValue(component, "cdx:github:action:ecosystem") === "cargo" ||
+      getPropertyValue(component, "cdx:github:step:usesCargo") === "true",
+  );
+}
+
+function getCargoFormulationEntries(bom) {
+  const formulation = Array.isArray(bom?.formulation)
+    ? bom.formulation
+    : bom?.formulation
+      ? [bom.formulation]
+      : [];
+  const matchingEntries = [];
+  for (const formulationEntry of formulation) {
+    const cargoComponents = (formulationEntry?.components || []).filter(
+      (component) =>
+        getPropertyValue(component, "cdx:rust:buildTool") === "cargo",
+    );
+    if (cargoComponents.length) {
+      matchingEntries.push({
+        ...formulationEntry,
+        components: cargoComponents,
+      });
+    }
+  }
+  return matchingEntries;
+}
+
+function getWorkflowFilesForComponent(component) {
+  const workflowFiles = (component?.properties || [])
+    .filter(
+      (property) =>
+        property?.name === "cdx:github:workflow:file" && property?.value,
+    )
+    .map((property) => property.value);
+  // A component enriched from a composite's transitive closure inherits the
+  // calling workflow's context, so the property is expected; the fallback
+  // keeps the pivot working on BOMs trimmed by other tooling.
+  return workflowFiles.length ? workflowFiles : ["(unknown workflow)"];
+}
+
+function getActionsLockComponents(bom) {
+  const locked = [];
+  const unlocked = [];
+  const transitive = [];
+  for (const component of bom?.components || []) {
+    if (
+      !getPropertyValue(component, "cdx:github:lock:commit") &&
+      !getPropertyValue(component, "cdx:github:action:isLocked") &&
+      getPropertyValue(component, "cdx:github:action:isTransitive") !== "true"
+    ) {
+      continue;
+    }
+    if (
+      getPropertyValue(component, "cdx:github:action:isTransitive") === "true"
+    ) {
+      transitive.push(component);
+    } else if (
+      getPropertyValue(component, "cdx:github:action:isLocked") === "true"
+    ) {
+      locked.push(component);
+    } else {
+      unlocked.push(component);
+    }
+  }
+  return { locked, unlocked, transitive };
+}
+
+const HBOM_FIRMWARE_PROPERTIES = Object.freeze([
+  "cdx:hbom:protocol",
+  "cdx:hbom:flags",
+  "cdx:hbom:guids",
+  "cdx:hbom:instanceIds",
+  "cdx:hbom:createdEpoch",
+  "cdx:hbom:firmwareDate",
+]);
+
+const HBOM_BUS_SECURITY_PROPERTIES = Object.freeze([
+  "cdx:hbom:securityLevel",
+  "cdx:hbom:iommuProtection",
+  "cdx:hbom:policy",
+  "cdx:hbom:authorized",
+  "cdx:hbom:usbVersion",
+  "cdx:hbom:usbClassName",
+  "cdx:hbom:usbInterfaceClasses",
+  "cdx:hbom:pciClass",
+  "cdx:hbom:pciClassCode",
+  "cdx:hbom:displayConnectorType",
+  "cdx:hbom:contentProtection",
+  "cdx:hbom:drmNode",
+]);
+
+const HBOM_POWER_PROPERTIES = Object.freeze([
+  "cdx:hbom:designCapacityPercent",
+  "cdx:hbom:energyNow",
+  "cdx:hbom:energyFull",
+  "cdx:hbom:energyFullDesign",
+  "cdx:hbom:chargeNow",
+  "cdx:hbom:chargeFull",
+  "cdx:hbom:chargeFullDesign",
+  "cdx:hbom:powerNow",
+  "cdx:hbom:voltageNow",
+  "cdx:hbom:currentNow",
+  "cdx:hbom:warningLevel",
+]);
+
+function getInteractiveHbomOrWarn(replContext) {
+  const interactiveBom = getInteractiveBom();
+  if (!interactiveBom) {
+    console.log(
+      "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+    );
+    replContext.displayPrompt();
+    return undefined;
+  }
+  if (!isLikelyHbom(interactiveBom)) {
+    console.log(
+      "This BOM does not look like an HBOM. Import an HBOM generated with 'cdxgen -t hbom' to use this view.",
+    );
+    replContext.displayPrompt();
+    return undefined;
+  }
+  return interactiveBom;
+}
+
+function filterHbomComponentsByProperties(
+  bom,
+  propertyNames,
+  hardwareClasses = [],
+) {
+  return (bom?.components || []).filter((component) => {
+    const hardwareClass = getPropertyValue(component, "cdx:hbom:hardwareClass");
+    if (hardwareClasses.includes(hardwareClass)) {
+      return true;
+    }
+    return propertyNames.some((propertyName) =>
+      Boolean(getPropertyValue(component, propertyName)),
+    );
+  });
+}
+
+function getDiagnosticDisplayDetail(diagnostic) {
+  return (
+    diagnostic.installHint ||
+    diagnostic.privilegeHint ||
+    diagnostic.message ||
+    diagnostic.code ||
+    "-"
+  );
+}
+
+let historyFile;
 const historyConfigDir = join(homedir(), ".config", ".cdxgen");
-if (!process.env.CDXGEN_REPL_HISTORY && !fs.existsSync(historyConfigDir)) {
+if (
+  !readEnvironmentVariable("CDXGEN_REPL_HISTORY") &&
+  !safeExistsSync(historyConfigDir)
+) {
   try {
-    fs.mkdirSync(historyConfigDir, { recursive: true });
+    safeMkdirSync(historyConfigDir, { recursive: true });
     historyFile = join(historyConfigDir, ".repl_history");
-  } catch (e) {
+  } catch (_e) {
     // ignore
   }
 } else {
   historyFile = join(historyConfigDir, ".repl_history");
 }
 
-export const importSbom = (sbomOrPath) => {
-  if (sbomOrPath && sbomOrPath.endsWith(".json") && fs.existsSync(sbomOrPath)) {
+export const importSbom = async (sbomOrPath) => {
+  const importTarget = String(sbomOrPath || "").trim();
+  if (!importTarget) {
+    console.log("⚠ An SBOM path or image reference is required.");
+    return;
+  }
+  if (importTarget.endsWith(".json") && safeExistsSync(importTarget)) {
     try {
-      sbom = JSON.parse(fs.readFileSync(sbomOrPath, "utf-8"));
-      console.log(`✅ SBOM imported successfully from ${sbomOrPath}`);
+      const importedBom = JSON.parse(readFileSync(importTarget, "utf-8"));
+      // A CycloneDX 2.0 document is read into the 1.x internal model so the
+      // pivots below keep working; the number of read losses is noted once.
+      const { internalBom, losses, specVersion } =
+        loadBomForAnalysis(importedBom);
+      sbom = internalBom;
+      sbomIs20 = specVersion === "2.0" && internalBom !== importedBom;
+      importedBom20 = sbomIs20 ? importedBom : undefined;
+      if (losses.length) {
+        console.log(`ℹ ${formatReadLossNotice(losses)}`);
+        thoughtLogReadLosses("cdxi", losses);
+      }
+      let bomType = "SBOM";
+      if (isSpdxJsonLd(sbom)) {
+        bomType = "SPDX";
+      }
+      if (sbom?.vulnerabilities && Array.isArray(sbom.vulnerabilities)) {
+        bomType = "VDR";
+      }
+      console.log(`✅ ${bomType} imported successfully from ${importTarget}`);
+      printSummary(sbom);
+      if (isLikelyHbom(sbom)) {
+        console.log(
+          "💭 HBOM detected. Try .hbomsummary, .hbomevidence, .hbomdiagnostics, or .hbomtips",
+        );
+      }
+      if (isLikelyObom(sbom)) {
+        console.log(
+          "💭 OBOM detected. Try .osinfocategories, .obomtips, .processes, or .services_snapshot",
+        );
+      }
+      if (isLikelyCargoBom(sbom)) {
+        console.log(
+          "💭 Cargo signals detected. Try .cargohotspots or .cargoworkflows.",
+        );
+      }
+      if (isLikelyActionsLockBom(sbom)) {
+        console.log(
+          "💭 GitHub Actions lockfile signals detected. Try .actionslock.",
+        );
+      }
+      if (isLikelyGolemBom(sbom)) {
+        console.log(
+          "💭 Go Evinse/Golem signals detected. Try .golemsummary, .golemhotspots, .golemcoverage, or .golemtips.",
+        );
+      }
+      if (getAuditAnnotations().length) {
+        console.log(
+          "💭 Audit annotations detected. Try .auditfindings, .auditactions, or .dispatchedges.",
+        );
+      }
     } catch (e) {
       console.log(
-        `⚠ Unable to import the SBOM from ${sbomOrPath} due to ${e}`
+        `⚠ Unable to import the BOM from ${importTarget} due to ${e}`,
+      );
+    }
+  } else if (isProtoBomPath(importTarget) && safeExistsSync(importTarget)) {
+    const { readBinary } = await importProtobomModule(
+      "cdxi",
+      "protobuf BOM input",
+    );
+    sbom = readBinary(importTarget, true);
+    sbomIs20 = false;
+    importedBom20 = undefined;
+    printSummary(sbom);
+  } else if (isSupportedSbomRegistryReference(importTarget)) {
+    try {
+      sbom = await getBomWithOras(importTarget);
+      sbomIs20 = false;
+      importedBom20 = undefined;
+      if (sbom) {
+        printSummary(sbom);
+      } else {
+        console.log(
+          `cyclonedx sbom attachment was not found within ${importTarget}`,
+        );
+      }
+    } catch (e) {
+      console.log(
+        `⚠ Unable to import the BOM from ${importTarget} due to ${e}`,
       );
     }
   } else {
-    console.log(`⚠ ${sbomOrPath} is invalid.`);
+    console.log(`⚠ ${importTarget} is invalid.`);
   }
 };
 // Load any sbom passed from the command line
 if (process.argv.length > 2) {
-  importSbom(process.argv[process.argv.length - 1]);
-  console.log("💭 Type .print to view the SBOM as a table");
-} else if (fs.existsSync("bom.json")) {
+  await importSbom(process.argv[process.argv.length - 1]);
+  console.log("💭 Type .print to view the BOM as a table");
+  console.log("💭 Type .trusted to list components with trusted publishing.");
+  console.log(
+    "💭 Type .provenance to list components with registry provenance evidence.",
+  );
+  if (isLikelyHbom(sbom)) {
+    console.log(
+      "💭 Type .hbomsummary to review the host profile, evidence coverage, hardware-class mix, and collector diagnostics.",
+    );
+  }
+  if (getAuditAnnotations().length) {
+    console.log(
+      "💭 Type .auditfindings to review cdx-audit and bom-audit annotations.",
+    );
+  }
+  if (isLikelyGolemBom(sbom)) {
+    console.log(
+      "💭 Type .golemsummary to review Go Evinse/Golem metadata and evidence coverage.",
+    );
+  }
+} else if (safeExistsSync("bom.json")) {
   // If the current directory has a bom.json load it
-  importSbom("bom.json");
+  await importSbom("bom.json");
 } else {
   console.log("💭 Use .create <path> to create an SBOM for the given path.");
-  console.log("💭 Use .import <json> to import an existing SBOM.");
+  console.log("💭 Use .import <json> to import an existing BOM.");
+  console.log(
+    "💭 For OBOM investigations, try .obomtips after importing an OBOM.",
+  );
+  console.log(
+    "💭 For HBOM investigations, try .hbomtips after importing an HBOM.",
+  );
   console.log("💭 Type .exit or press ctrl+d to close.");
 }
 
 const cdxgenRepl = repl.start(options);
+// A command that takes a while, such as .create, can end after the input has
+// closed, for example when the commands were piped in. Node.js ignores a prompt
+// on a closed interface and Deno throws, so the prompt is shown only while the
+// interface is open.
+const displayReplPrompt = cdxgenRepl.displayPrompt;
+cdxgenRepl.displayPrompt = function (...promptArgs) {
+  if (this.closed) {
+    return;
+  }
+  return displayReplPrompt.apply(this, promptArgs);
+};
 if (historyFile) {
   cdxgenRepl.setupHistory(
-    process.env.CDXGEN_REPL_HISTORY || historyFile,
+    readEnvironmentVariable("CDXGEN_REPL_HISTORY") || historyFile,
     (err) => {
       if (err) {
         console.log(
-          "⚠ REPL history would not be persisted for this session. Set the environment variable CDXGEN_REPL_HISTORY to specify a custom history file"
+          "⚠ REPL history would not be persisted for this session. Set the environment variable CDXGEN_REPL_HISTORY to specify a custom history file",
         );
       }
-    }
+    },
   );
 }
 cdxgenRepl.defineCommand("create", {
   help: "create an SBOM for the given path",
   async action(sbomOrPath) {
     this.clearBufferedCommand();
-    const tempDir = fs.mkdtempSync(join(tmpdir(), "cdxgen-repl-"));
+    const tempDir = safeMkdtempSync(join(getTmpDir(), "cdxgen-repl-"));
     const bomFile = join(tempDir, "bom.json");
-    const bomNSData = await createBom(sbomOrPath, {
+    const createOptions = {
       multiProject: true,
-      installDeps: true,
-      output: bomFile
+      installDeps: !isDryRun,
+      output: bomFile,
+    };
+    // Installs follow the same rule as the cdxgen command: off in secure mode
+    // unless CDXGEN_INSTALL_DEPS=true, and off with CDXGEN_INSTALL_DEPS=false.
+    // cdxi has no options of its own, so only the environment is read.
+    applyOperatorToolingChoice(createOptions, {
+      argv: [],
+      isSecureMode: isSecureModeActive(),
     });
+    const bomNSData = await createBom(sbomOrPath, createOptions);
     if (bomNSData) {
       sbom = bomNSData.bomJson;
+      sbomIs20 = false;
+      importedBom20 = undefined;
       console.log("✅ BOM imported successfully.");
       console.log("💭 Type .print to view the BOM as a table");
+      console.log(
+        "💭 Type .trusted to list components with trusted publishing.",
+      );
+      console.log(
+        "💭 Type .provenance to list components with registry provenance evidence.",
+      );
+      if (
+        sbom?.components?.some(
+          (component) =>
+            component?.type === "machine-learning-model" ||
+            component?.modelCard ||
+            component?.pedigree,
+        )
+      ) {
+        console.log(
+          "💭 Type .aibom, .aipedigree, .aivariants, or .aidatasets for focused AI-BOM views.",
+        );
+      }
+      if (isLikelyHbom(sbom)) {
+        console.log(
+          "💭 Type .hbomsummary or .hbomdiagnostics for focused hardware inventory and collector-diagnostic summaries.",
+        );
+      }
+      if (getAuditAnnotations().length) {
+        console.log(
+          "💭 Type .auditfindings to review cdx-audit and bom-audit annotations.",
+        );
+      }
+      if (isLikelyCargoBom(sbom)) {
+        console.log(
+          "💭 Type .cargohotspots or .cargoworkflows for Cargo-specific pivots.",
+        );
+      }
+      if (isLikelyActionsLockBom(sbom)) {
+        console.log(
+          "💭 Type .actionslock for the GitHub Actions lockfile pivot.",
+        );
+      }
+      if (isLikelyGolemBom(sbom)) {
+        console.log(
+          "💭 Type .golemsummary, .golemhotspots, or .golemcoverage for Go Evinse/Golem pivots.",
+        );
+      }
+      if (getMemorySafetyComponents(sbom).length) {
+        console.log(
+          "Type .unsafehotspots for the components that carry memory-safety findings.",
+        );
+      }
     } else {
       console.log("BOM was not generated successfully");
     }
     this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("import", {
   help: "import an existing BOM",
-  action(sbomOrPath) {
+  async action(sbomOrPath) {
     this.clearBufferedCommand();
-    importSbom(sbomOrPath);
+    await importSbom(sbomOrPath);
     this.displayPrompt();
-  }
+  },
+});
+cdxgenRepl.defineCommand("summary", {
+  help: "summarize an existing BOM",
+  action() {
+    if (sbom) {
+      printSummary(sbom);
+    } else {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("aibom", {
+  help: "show an operator-friendly AI-BOM summary with pedigree and quantization context",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printAiBomInsights(interactiveBom);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("aipedigree", {
+  help: "show AI model ancestry, pedigree notes, and related variants",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printAiBomPedigree(interactiveBom);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("aivariants", {
+  help: "show detected fine-tuned, distilled, quantized, unlocked, and abliterated models",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printAiBomVariants(interactiveBom);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("aidatasets", {
+  help: "show model card dataset usage for AI models",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printAiBomDatasets(interactiveBom);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("hbomsummary", {
+  help: "summarize HBOM host metadata, evidence coverage, and hardware-class mix",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+      this.displayPrompt();
+      return;
+    }
+    if (!isLikelyHbom(interactiveBom)) {
+      console.log(
+        "This BOM does not look like an HBOM. Import an HBOM generated with 'cdxgen -t hbom' to use this view.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const hbomSummary = getHbomSummary(interactiveBom);
+    printKeyValueTable("HBOM summary", [
+      ["Host", hbomSummary.metadataName],
+      ["Component type", hbomSummary.metadataType],
+      ["Manufacturer", hbomSummary.manufacturer],
+      ["Platform", hbomSummary.platform],
+      ["Architecture", hbomSummary.architecture],
+      ["Collector profile", hbomSummary.collectorProfile],
+      ["Identifier policy", hbomSummary.identifierPolicy],
+      ["Component count", hbomSummary.componentCount],
+      ["Hardware class count", hbomSummary.hardwareClassCount],
+      [
+        "Top hardware classes",
+        formatHbomHardwareClassSummary(hbomSummary.hardwareClassCounts),
+      ],
+      ["Command evidence count", hbomSummary.evidenceCommandCount],
+      ["Observed file count", hbomSummary.evidenceFileCount],
+    ]);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("hbomclasses", {
+  help: "show HBOM component counts by hardware class",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+      this.displayPrompt();
+      return;
+    }
+    if (!isLikelyHbom(interactiveBom)) {
+      console.log(
+        "This BOM does not look like an HBOM. Import an HBOM generated with 'cdxgen -t hbom' to use this view.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const hbomSummary = getHbomSummary(interactiveBom);
+    if (!hbomSummary.hardwareClassCounts.length) {
+      console.log(
+        "No HBOM hardware classes were found on the loaded BOM. Check whether the document includes cdx:hbom:hardwareClass properties.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printAuditTable("HBOM hardware classes", [
+      ["Hardware class", "Count"],
+      ...hbomSummary.hardwareClassCounts.map(({ hardwareClass, count }) => [
+        hardwareClass,
+        `${count}`,
+      ]),
+    ]);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("hbomevidence", {
+  help: "show HBOM collector profile plus command and observed-file evidence",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+      this.displayPrompt();
+      return;
+    }
+    if (!isLikelyHbom(interactiveBom)) {
+      console.log(
+        "This BOM does not look like an HBOM. Import an HBOM generated with 'cdxgen -t hbom' to use this view.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const hbomSummary = getHbomSummary(interactiveBom);
+    printKeyValueTable("HBOM evidence overview", [
+      ["Collector profile", hbomSummary.collectorProfile],
+      ["Command evidence count", hbomSummary.evidenceCommandCount],
+      ["Observed file count", hbomSummary.evidenceFileCount],
+    ]);
+    if (hbomSummary.evidenceCommands.length) {
+      printAuditTable("HBOM command evidence", [
+        ["Command #", "Evidence"],
+        ...hbomSummary.evidenceCommands.map((command, index) => [
+          `${index + 1}`,
+          command,
+        ]),
+      ]);
+    }
+    if (hbomSummary.evidenceFiles.length) {
+      printAuditTable("HBOM observed files", [
+        ["File #", "Path"],
+        ...hbomSummary.evidenceFiles.map((filePath, index) => [
+          `${index + 1}`,
+          filePath,
+        ]),
+      ]);
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("instrumented", {
+  help: "show dynamically instrumented libraries and verification evidence",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const instrumentedList = (interactiveBom.components || []).filter((c) =>
+      c.evidence?.identity?.some((id) =>
+        id.methods?.some((m) => m.technique === "instrumentation"),
+      ),
+    );
+    if (!instrumentedList.length) {
+      console.log(
+        "No dynamically instrumented components found in the loaded BOM.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const rows = [["Name", "Version", "Path", "Confidence"]];
+    for (const comp of instrumentedList) {
+      const pathProp =
+        comp.properties?.find((p) => p.name === "cdx:file_path")?.value || "";
+      const confidence = comp.evidence?.identity?.[0]?.confidence || "";
+      rows.push([
+        comp.name,
+        comp.version || "unknown",
+        pathProp,
+        String(confidence),
+      ]);
+    }
+    console.log(
+      table(rows, {
+        header: {
+          alignment: "center",
+          content: "Dynamically Instrumented Components",
+        },
+      }),
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("hbomdiagnostics", {
+  help: "show parsed HBOM command diagnostics, issue counts, and install or privilege guidance",
+  action() {
+    const interactiveBom = getInteractiveHbomOrWarn(this);
+    if (!interactiveBom) {
+      return;
+    }
+    const hbomSummary = getHbomSummary(interactiveBom);
+    if (!hbomSummary.commandDiagnosticCount) {
+      console.log(
+        "No HBOM command diagnostics were found. This usually means the collector completed without recording missing-command or permission-denied enrichments.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printKeyValueTable("HBOM diagnostic overview", [
+      ["Diagnostic count", hbomSummary.commandDiagnosticCount],
+      ["Actionable diagnostics", hbomSummary.actionableDiagnosticCount],
+      ["Missing commands", hbomSummary.missingCommandCount],
+      ["Permission denied", hbomSummary.permissionDeniedCount],
+      ["Partial support", hbomSummary.partialSupportCount],
+      ["Timeouts", hbomSummary.timeoutCount],
+      ["Other command errors", hbomSummary.commandErrorCount],
+      ["Diagnostic issues", hbomSummary.diagnosticIssues.join(", ")],
+      ["Missing command IDs", hbomSummary.missingCommandIds.join(", ")],
+      ["Permission-denied IDs", hbomSummary.permissionDeniedIds.join(", ")],
+      ["Install hint count", hbomSummary.installHintCount],
+      ["Privilege hint count", hbomSummary.privilegeHintCount],
+      [
+        "Requires privileged rerun",
+        hbomSummary.requiresPrivilegedEnrichment ? "yes" : "no",
+      ],
+    ]);
+    printAuditTable("HBOM command diagnostics", [
+      ["Issue", "Diagnostic ID", "Command", "Hint / Message"],
+      ...hbomSummary.commandDiagnostics.map((diagnostic) => [
+        diagnostic.issue || "unknown",
+        diagnostic.id || "-",
+        diagnostic.command || "-",
+        getDiagnosticDisplayDetail(diagnostic),
+      ]),
+    ]);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("hbomfirmware", {
+  help: "show firmware, board, TPM, and update-managed HBOM components plus host firmware provenance",
+  action() {
+    const interactiveBom = getInteractiveHbomOrWarn(this);
+    if (!interactiveBom) {
+      return;
+    }
+    const metadataComponent = interactiveBom.metadata?.component;
+    const firmwareComponents = filterHbomComponentsByProperties(
+      interactiveBom,
+      HBOM_FIRMWARE_PROPERTIES,
+      ["firmware", "board", "tpm"],
+    );
+    const metadataEntries = [
+      [
+        "Board vendor",
+        getPropertyValue(metadataComponent, "cdx:hbom:boardVendor"),
+      ],
+      ["Board name", getPropertyValue(metadataComponent, "cdx:hbom:boardName")],
+      [
+        "BIOS vendor",
+        getPropertyValue(metadataComponent, "cdx:hbom:biosVendor"),
+      ],
+      [
+        "BIOS version",
+        getPropertyValue(metadataComponent, "cdx:hbom:biosVersion"),
+      ],
+      [
+        "Firmware date",
+        getPropertyValue(metadataComponent, "cdx:hbom:firmwareDate"),
+      ],
+      [
+        "Device-tree revision",
+        getPropertyValue(metadataComponent, "cdx:hbom:deviceTreeRevision"),
+      ],
+    ];
+    const hasMetadataProvenance = metadataEntries.some(([, value]) =>
+      Boolean(value),
+    );
+    if (!firmwareComponents.length && !hasMetadataProvenance) {
+      console.log(
+        "No focused firmware or board provenance pivots were found. Import an HBOM from a host that exposes board, TPM, or firmware-management metadata to use this view.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    if (hasMetadataProvenance) {
+      printKeyValueTable("HBOM host firmware provenance", metadataEntries);
+    }
+    if (firmwareComponents.length) {
+      printTable(
+        { components: firmwareComponents, dependencies: [] },
+        undefined,
+        undefined,
+        `Found ${firmwareComponents.length} firmware, board, TPM, or update-managed component(s).`,
+      );
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("hbombuses", {
+  help: "show bus, connector, USB, PCI, and external-expansion HBOM components with security or topology metadata",
+  action() {
+    const interactiveBom = getInteractiveHbomOrWarn(this);
+    if (!interactiveBom) {
+      return;
+    }
+    const busComponents = filterHbomComponentsByProperties(
+      interactiveBom,
+      HBOM_BUS_SECURITY_PROPERTIES,
+      [
+        "bus",
+        "usb-device",
+        "pci-device",
+        "display-adapter",
+        "display-connector",
+      ],
+    );
+    if (!busComponents.length) {
+      console.log(
+        "No bus or connector components with focused security or topology metadata were found.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printTable(
+      { components: busComponents, dependencies: [] },
+      undefined,
+      undefined,
+      `Found ${busComponents.length} bus, USB, PCI, or display-link component(s) with bus-security or topology pivots.`,
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("hbompower", {
+  help: "show HBOM power and battery components with detailed design-capacity and runtime telemetry",
+  action() {
+    const interactiveBom = getInteractiveHbomOrWarn(this);
+    if (!interactiveBom) {
+      return;
+    }
+    const powerComponents = filterHbomComponentsByProperties(
+      interactiveBom,
+      HBOM_POWER_PROPERTIES,
+      ["power"],
+    );
+    if (!powerComponents.length) {
+      console.log(
+        "No focused power or battery telemetry components were found on the loaded HBOM.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printTable(
+      { components: powerComponents, dependencies: [] },
+      undefined,
+      undefined,
+      `Found ${powerComponents.length} power or battery component(s) with detailed runtime telemetry.`,
+    );
+    this.displayPrompt();
+  },
 });
 cdxgenRepl.defineCommand("exit", {
   help: "exit",
   action() {
     this.close();
-  }
+  },
 });
 cdxgenRepl.defineCommand("sbom", {
   help: "show the current sbom",
@@ -139,11 +1203,11 @@ cdxgenRepl.defineCommand("sbom", {
       console.log(sbom);
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an existing BOM"
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
       );
     }
     this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("search", {
   help: "search the current bom. performs case insensitive search on various attributes.",
@@ -151,31 +1215,50 @@ cdxgenRepl.defineCommand("search", {
     if (sbom) {
       if (searchStr) {
         try {
-          if (!searchStr.includes("~>")) {
-            searchStr = `components[group ~> /${searchStr}/i or name ~> /${searchStr}/i or description ~> /${searchStr}/i or publisher ~> /${searchStr}/i or purl ~> /${searchStr}/i]`;
+          let fixedSearchStr = searchStr.replaceAll("/", "\\/");
+          let dependenciesSearchStr = fixedSearchStr;
+          if (!fixedSearchStr.includes("~>")) {
+            dependenciesSearchStr = `dependencies[ref ~> /${fixedSearchStr}/i or dependsOn ~> /${fixedSearchStr}/i or provides ~> /${fixedSearchStr}/i]`;
+            fixedSearchStr = `components[group ~> /${fixedSearchStr}/i or name ~> /${fixedSearchStr}/i or description ~> /${fixedSearchStr}/i or publisher ~> /${fixedSearchStr}/i or purl ~> /${fixedSearchStr}/i or tags ~> /${fixedSearchStr}/i]`;
           }
-          const expression = jsonata(searchStr);
-          let components = await expression.evaluate(sbom);
+          const expression = jsonata(fixedSearchStr);
+          const bomForSearch = searchStr.includes("~>")
+            ? sbom
+            : getInteractiveBom();
+          let components = await expression.evaluate(bomForSearch);
+          const dexpression = jsonata(dependenciesSearchStr);
+          let dependencies = await dexpression.evaluate(bomForSearch);
+          if (components && !Array.isArray(components)) {
+            components = [components];
+          }
+          if (dependencies && !Array.isArray(dependencies)) {
+            dependencies = [dependencies];
+          }
           if (!components) {
             console.log("No results found!");
           } else {
-            printTable({ components, dependencies: [] });
+            printTable({ components, dependencies }, undefined, searchStr);
+            if (dependencies?.length) {
+              printDependencyTree(
+                { components, dependencies },
+                "dependsOn",
+                searchStr,
+              );
+            }
           }
         } catch (e) {
           console.log(e);
         }
       } else {
-        console.log(
-          "⚠ Specify the search string. Eg: .search <search string>"
-        );
+        console.log('⚠ Specify the search string. Eg: .search "search string"');
       }
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an existing BOM"
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
       );
     }
     this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("sort", {
   help: "sort the current bom based on the attribute",
@@ -187,7 +1270,7 @@ cdxgenRepl.defineCommand("sort", {
             sortStr = `components^(${sortStr})`;
           }
           const expression = jsonata(sortStr);
-          let components = await expression.evaluate(sbom);
+          const components = await expression.evaluate(sbom);
           if (!components) {
             console.log("No results found!");
           } else {
@@ -205,11 +1288,11 @@ cdxgenRepl.defineCommand("sort", {
       }
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an existing BOM"
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
       );
     }
     this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("query", {
   help: "query the current bom using jsonata expression",
@@ -224,58 +1307,281 @@ cdxgenRepl.defineCommand("query", {
         }
       } else {
         console.log(
-          "⚠ Specify the search specification in jsonata format. Eg: .query metadata.component"
+          "⚠ Specify the search specification in jsonata format. Eg: .query metadata.component",
         );
       }
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an existing BOM"
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
       );
     }
     this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("print", {
   help: "print the current bom as a table",
   action() {
-    if (sbom) {
-      printTable(sbom);
+    const interactiveBom = getInteractiveBom();
+    if (interactiveBom) {
+      printTable(interactiveBom);
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an existing BOM"
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
       );
     }
     this.displayPrompt();
-  }
+  },
+});
+cdxgenRepl.defineCommand("trusted", {
+  help: "print components with trusted publishing",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (interactiveBom?.components) {
+      const trustedComponents = getTrustedComponents(interactiveBom.components);
+      if (!trustedComponents.length) {
+        console.log(
+          "No trusted-publishing components found. Look for components enriched with cdx:npm:trustedPublishing or cdx:pypi:trustedPublishing.",
+        );
+      } else {
+        printTable(
+          { components: trustedComponents, dependencies: [] },
+          undefined,
+          undefined,
+          `Found ${trustedComponents.length} trusted component(s) backed by trusted publishing metadata.`,
+        );
+      }
+    } else {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("provenance", {
+  help: "print components with direct registry provenance evidence",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (interactiveBom?.components) {
+      const provenanceComponents = getProvenanceComponents(
+        interactiveBom.components,
+      );
+      if (!provenanceComponents.length) {
+        console.log(
+          "No provenance-backed components found. Look for registry URLs, digests, signatures, or key IDs captured as component properties.",
+        );
+      } else {
+        printTable(
+          { components: provenanceComponents, dependencies: [] },
+          undefined,
+          undefined,
+          `Found ${provenanceComponents.length} component(s) with direct registry provenance evidence.`,
+        );
+      }
+    } else {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("cryptos", {
+  help: "print the components of type cryptographic-asset as a table",
+  action() {
+    if (sbom) {
+      printTable(sbom, ["cryptographic-asset"]);
+    } else {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("certs", {
+  help: "print the certificate components with role, issuer, expiry and SPKI prefix",
+  action() {
+    if (sbom) {
+      printCertificatesTable(sbom);
+    } else {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("pqc", {
+  help: "print the post-quantum migration view: class, CNSA status, replacement and agility per algorithm, with the project agility summary",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printPqcMigrationTable(interactiveBom);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("certchain", {
+  help: "show the issuer chain above a certificate and the certificates issued under it (.certchain <bom-ref|spki-prefix|cert-prefix>)",
+  action(selector) {
+    if (sbom) {
+      printCertificateChain(sbom, selector);
+    } else {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("sourcecryptos", {
+  help: "show source-derived cryptographic assets detected from JS AST analysis",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom?.components) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const sourceCryptoComponents = getSourceDerivedCryptoComponents(
+      interactiveBom.components,
+    );
+    if (!sourceCryptoComponents.length) {
+      console.log(
+        "No source-derived crypto assets found. Generate a CBOM or SBOM with source crypto analysis to use this view.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printTable(
+      { components: sourceCryptoComponents, dependencies: [] },
+      ["cryptographic-asset"],
+      undefined,
+      `Found ${sourceCryptoComponents.length} source-derived cryptographic asset component(s).`,
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("unpackagedbins", {
+  help: "show executable file components that were not matched to OS package ownership",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom?.components) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const unpackagedExecutables = getUnpackagedExecutableComponents(
+      interactiveBom.components,
+    );
+    if (!unpackagedExecutables.length) {
+      console.log(
+        "No unpackaged executable file components found. Import a container or rootfs BOM with native file inventory to use this view.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printTable(
+      { components: unpackagedExecutables, dependencies: [] },
+      ["file"],
+      undefined,
+      `Found ${unpackagedExecutables.length} executable file component(s) that were not traced to OS package ownership.`,
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("unpackagedlibs", {
+  help: "show shared library file components that were not matched to OS package ownership",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom?.components) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const unpackagedSharedLibraries = getUnpackagedSharedLibraryComponents(
+      interactiveBom.components,
+    );
+    if (!unpackagedSharedLibraries.length) {
+      console.log(
+        "No unpackaged shared library file components found. Import a container or rootfs BOM with native file inventory to use this view.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printTable(
+      { components: unpackagedSharedLibraries, dependencies: [] },
+      ["file"],
+      undefined,
+      `Found ${unpackagedSharedLibraries.length} shared library file component(s) that were not traced to OS package ownership.`,
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("frameworks", {
+  help: "print the components of type framework as a table",
+  action() {
+    if (sbom) {
+      printTable(sbom, ["framework"]);
+    } else {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+    }
+    this.displayPrompt();
+  },
 });
 cdxgenRepl.defineCommand("tree", {
   help: "display the dependency tree",
   action() {
-    if (sbom) {
-      printDependencyTree(sbom);
+    const interactiveBom = getInteractiveBom();
+    if (interactiveBom) {
+      printDependencyTree(interactiveBom);
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an existing BOM"
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
       );
     }
     this.displayPrompt();
-  }
+  },
+});
+cdxgenRepl.defineCommand("provides", {
+  help: "display the provides tree",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (interactiveBom) {
+      printDependencyTree(interactiveBom, "provides");
+    } else {
+      console.log(
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
+      );
+    }
+    this.displayPrompt();
+  },
 });
 cdxgenRepl.defineCommand("validate", {
   help: "validate the bom using jsonschema",
   action() {
     if (sbom) {
-      const result = validateBom(sbom);
-      if (result) {
-        console.log("SBOM is valid!");
-      }
+      // A 2.0 import is validated as the 2.0 document, not as the model.
+      validateBom(getBomDocument()).then((result) => {
+        if (result) {
+          console.log("BOM is valid!");
+        }
+      });
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an existing BOM"
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
       );
     }
     this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("save", {
   help: "save the bom to a new file",
@@ -284,15 +1590,24 @@ cdxgenRepl.defineCommand("save", {
       if (!saveToFile) {
         saveToFile = "bom.json";
       }
-      fs.writeFileSync(saveToFile, JSON.stringify(sbom, null, 2));
+      if (isDryRun) {
+        console.log(
+          `⚠ Dry run mode blocks saving the BOM to ${saveToFile}. Disable --dry-run or CDXGEN_DRY_RUN to persist it.`,
+        );
+        this.displayPrompt();
+        return;
+      }
+      // A 2.0 import is saved as a 2.0 document rendered from the model.
+      const document = sbomIs20 ? renderCycloneDx20(sbom) : sbom;
+      safeWriteSync(saveToFile, JSON.stringify(document, null, 2));
       console.log(`BOM saved successfully to ${saveToFile}`);
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an existing BOM"
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
       );
     }
     this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("update", {
   help: "update the bom components based on the given query",
@@ -302,25 +1617,27 @@ cdxgenRepl.defineCommand("update", {
         return;
       }
       if (!updateSpec.startsWith("|")) {
-        updateSpec = "|" + updateSpec;
+        updateSpec = `|${updateSpec}`;
       }
       if (!updateSpec.endsWith("|")) {
-        updateSpec = updateSpec + "|";
+        updateSpec = `${updateSpec}|`;
       }
-      updateSpec = "$ ~> " + updateSpec;
+      updateSpec = `$ ~> ${updateSpec}`;
       const expression = jsonata(updateSpec);
       const newSbom = await expression.evaluate(sbom);
       if (newSbom && newSbom.components.length <= sbom.components.length) {
         sbom = newSbom;
+        // The model changed, so a 2.0 import is rendered again on use.
+        importedBom20 = undefined;
       }
       console.log("BOM updated successfully.");
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an existing BOM"
+        "⚠ No BOM is loaded. Use .import command to import an existing BOM",
       );
     }
     this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("occurrences", {
   help: "view components with evidence.occurrences",
@@ -328,12 +1645,12 @@ cdxgenRepl.defineCommand("occurrences", {
     if (sbom) {
       try {
         const expression = jsonata(
-          "components[$count(evidence.occurrences) > 0]"
+          "components[$count(evidence.occurrences) > 0]",
         );
         let components = await expression.evaluate(sbom);
         if (!components) {
           console.log(
-            "No results found. Use evinse command to generate an BOM with evidence."
+            "No results found. Use evinse command to generate an BOM with evidence.",
           );
         } else {
           if (!Array.isArray(components)) {
@@ -346,27 +1663,11 @@ cdxgenRepl.defineCommand("occurrences", {
       }
     } else {
       console.log(
-        "⚠ No BOM is loaded. Use .import command to import an evinse BOM"
+        "⚠ No BOM is loaded. Use .import command to import an evinse BOM",
       );
     }
     this.displayPrompt();
-  }
-});
-cdxgenRepl.defineCommand("discord", {
-  help: "display the discord invite link for support",
-  async action() {
-    console.log("Head to https://discord.gg/pF4BYWEJcS for support");
-    this.displayPrompt();
-  }
-});
-cdxgenRepl.defineCommand("sponsor", {
-  help: "display the sponsorship link to fund this project",
-  async action() {
-    console.log(
-      "Hey, thanks a lot for considering! https://github.com/sponsors/prabhu"
-    );
-    this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("callstack", {
   help: "view components with evidence.callstack",
@@ -374,12 +1675,12 @@ cdxgenRepl.defineCommand("callstack", {
     if (sbom) {
       try {
         const expression = jsonata(
-          "components[$count(evidence.callstack.frames) > 0]"
+          "components[$count(evidence.callstack.frames) > 0]",
         );
         let components = await expression.evaluate(sbom);
         if (!components) {
           console.log(
-            "callstack evidence was not found. Use evinse command to generate an SBOM with evidence."
+            "callstack evidence was not found. Use evinse command to generate an SBOM with evidence.",
           );
         } else {
           if (!Array.isArray(components)) {
@@ -392,11 +1693,11 @@ cdxgenRepl.defineCommand("callstack", {
       }
     } else {
       console.log(
-        "⚠ No SBOM is loaded. Use .import command to import an evinse SBOM"
+        "⚠ No SBOM is loaded. Use .import command to import an evinse SBOM",
       );
     }
     this.displayPrompt();
-  }
+  },
 });
 cdxgenRepl.defineCommand("services", {
   help: "view services",
@@ -407,7 +1708,7 @@ cdxgenRepl.defineCommand("services", {
         let services = await expression.evaluate(sbom);
         if (!services) {
           console.log(
-            "No services found. Use evinse command to generate an SBOM with evidence."
+            "No services found. Use evinse command to generate a SaaSBOM with evidence.",
           );
         } else {
           if (!Array.isArray(services)) {
@@ -420,11 +1721,516 @@ cdxgenRepl.defineCommand("services", {
       }
     } else {
       console.log(
-        "⚠ No SBOM is loaded. Use .import command to import an evinse SBOM"
+        "⚠ No SaaSBOM is loaded. Use .import command to import a SaaSBOM",
       );
     }
     this.displayPrompt();
-  }
+  },
+});
+cdxgenRepl.defineCommand("vulnerabilities", {
+  help: "view vulnerabilities",
+  async action() {
+    if (sbom) {
+      try {
+        const expression = jsonata("vulnerabilities");
+        let vulnerabilities = await expression.evaluate(sbom);
+        if (!vulnerabilities) {
+          console.log(
+            "No vulnerabilities found. Use depscan to generate a VDR file with vulnerabilities.",
+          );
+        } else {
+          if (!Array.isArray(vulnerabilities)) {
+            vulnerabilities = [vulnerabilities];
+          }
+          printVulnerabilities(vulnerabilities);
+        }
+      } catch (e) {
+        console.log(e);
+      }
+    } else {
+      console.log("⚠ No BOM is loaded. Use .import command to import a VDR");
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("formulation", {
+  help: "view formulation",
+  async action() {
+    if (sbom) {
+      try {
+        const expression = jsonata("formulation");
+        let formulation = await expression.evaluate(sbom);
+        if (!formulation) {
+          console.log(
+            "No formulation found. Pass the argument --include-formulation to generate SBOM with formulation details.",
+          );
+        } else {
+          if (!Array.isArray(formulation)) {
+            formulation = [formulation];
+          }
+          printFormulation({ formulation });
+        }
+      } catch (e) {
+        console.log(e);
+      }
+    } else {
+      console.log("⚠ No SBOM is loaded. Use .import command to import an SBOM");
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("cargohotspots", {
+  help: "show Cargo package components with high-signal source, workspace, or build metadata",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom?.components) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const cargoComponents = getCargoHotspotComponents(interactiveBom);
+    if (!cargoComponents.length) {
+      console.log(
+        "No Cargo hotspot components found. Look for Cargo BOMs enriched with manifest, registry, or workspace metadata.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printTable(
+      { components: cargoComponents, dependencies: [] },
+      undefined,
+      undefined,
+      `Found ${cargoComponents.length} Cargo component(s) with high-signal source, workspace, or build metadata.`,
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("cargoworkflows", {
+  help: "show Cargo-native build formulation plus Cargo-related workflow actions and run steps",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const cargoWorkflowComponents = getCargoWorkflowComponents(interactiveBom);
+    const cargoFormulation = getCargoFormulationEntries(interactiveBom);
+    if (!cargoWorkflowComponents.length && !cargoFormulation.length) {
+      console.log(
+        "No Cargo workflow or formulation pivots found. Import an SBOM generated with --include-formulation for Cargo projects.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    if (cargoWorkflowComponents.length) {
+      printTable(
+        { components: cargoWorkflowComponents, dependencies: [] },
+        undefined,
+        undefined,
+        `Found ${cargoWorkflowComponents.length} Cargo-related workflow component(s).`,
+      );
+    }
+    if (cargoFormulation.length) {
+      printFormulation({ formulation: cargoFormulation });
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("actionslock", {
+  help: "show actions a GitHub Actions lockfile locks, leaves unlocked, or adds as transitive, per workflow",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const { locked, unlocked, transitive } =
+      getActionsLockComponents(interactiveBom);
+    const lockEntries = [
+      ...locked.map((component) => ({ component, state: "locked" })),
+      ...unlocked.map((component) => ({ component, state: "unlocked" })),
+      ...transitive.map((component) => ({ component, state: "transitive" })),
+    ];
+    if (!lockEntries.length) {
+      console.log(
+        "No GitHub Actions lockfile components found. Import an SBOM generated with --include-formulation for a repository that commits .github/workflows/actions.lock, or scan one with -t github.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const entriesByWorkflow = new Map();
+    for (const entry of lockEntries) {
+      for (const workflowFile of getWorkflowFilesForComponent(
+        entry.component,
+      )) {
+        const workflowEntries = entriesByWorkflow.get(workflowFile) || [];
+        workflowEntries.push(entry);
+        entriesByWorkflow.set(workflowFile, workflowEntries);
+      }
+    }
+    for (const [workflowFile, workflowEntries] of entriesByWorkflow) {
+      console.log(`${workflowFile}:`);
+      for (const { component, state } of workflowEntries) {
+        console.log(`  ${state}: ${component.purl || component.name}`);
+      }
+    }
+    printTable(
+      {
+        components: lockEntries.map((entry) => entry.component),
+        dependencies: [],
+      },
+      undefined,
+      undefined,
+      `Found ${locked.length} locked, ${unlocked.length} unlocked, and ${transitive.length} transitive action component(s).`,
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("golemsummary", {
+  help: "summarize Go Evinse/Golem metadata and evidence coverage",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    if (!isLikelyGolemBom(interactiveBom)) {
+      console.log(
+        "No Golem properties found. Generate an evidence BOM with evinse -l go to use this view.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const rootComponent = interactiveBom.metadata?.component || {};
+    const golemComponents = getGolemComponents(interactiveBom);
+    const hotspotComponents = getGolemHotspotComponents(interactiveBom);
+    const coverageComponents = getGolemCoverageComponents(interactiveBom);
+    printKeyValueTable("Go Evinse / Golem summary", [
+      [
+        "Tool version",
+        getPropertyValue(rootComponent, "cdx:golem:toolVersion"),
+      ],
+      [
+        "Call graph mode",
+        getPropertyValue(rootComponent, "cdx:golem:callGraphMode"),
+      ],
+      ["Packages", getPropertyValue(rootComponent, "cdx:golem:packageCount")],
+      ["Modules", getPropertyValue(rootComponent, "cdx:golem:moduleCount")],
+      ["Files", getPropertyValue(rootComponent, "cdx:golem:fileCount")],
+      [
+        "Generated files",
+        getPropertyValue(rootComponent, "cdx:golem:generatedFileCount"),
+      ],
+      ["Imports", getPropertyValue(rootComponent, "cdx:golem:importCount")],
+      ["Usages", getPropertyValue(rootComponent, "cdx:golem:usageCount")],
+      [
+        "Runtime usages",
+        getPropertyValue(rootComponent, "cdx:golem:runtimeUsageCount"),
+      ],
+      [
+        "Test usages",
+        getPropertyValue(rootComponent, "cdx:golem:testUsageCount"),
+      ],
+      [
+        "Build directives",
+        getPropertyValue(rootComponent, "cdx:golem:buildDirectiveKinds"),
+      ],
+      [
+        "Native artifact kinds",
+        getPropertyValue(rootComponent, "cdx:golem:nativeArtifactKinds"),
+      ],
+      [
+        "Security signal categories",
+        getPropertyValue(rootComponent, "cdx:golem:securitySignalCategories"),
+      ],
+      [
+        "Go directive",
+        getPropertyValue(rootComponent, "cdx:golem:goDirectiveVersion"),
+      ],
+      [
+        "Toolchain directive",
+        getPropertyValue(rootComponent, "cdx:golem:toolchainDirective"),
+      ],
+      ["Components with Golem properties", golemComponents.length],
+      ["Components with evidence coverage", coverageComponents.length],
+      ["Hotspot components", hotspotComponents.length],
+    ]);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("golemhotspots", {
+  help: "show Go components with Golem security, replacement, private, or vendored signals",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom?.components) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const hotspotComponents = getGolemHotspotComponents(interactiveBom);
+    if (!hotspotComponents.length) {
+      console.log(
+        "No Golem hotspot components found. Look for cdx:golem security signals, local replacements, private modules, or vendored modules.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printTable(
+      { components: hotspotComponents, dependencies: [] },
+      undefined,
+      undefined,
+      `Found ${hotspotComponents.length} Go component(s) with Golem hotspot properties.`,
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("golemcoverage", {
+  help: "show Go components with Golem occurrence, scope, or call-stack evidence",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom?.components) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const coverageComponents = getGolemCoverageComponents(interactiveBom);
+    if (!coverageComponents.length) {
+      console.log(
+        "No Golem coverage components found. Generate an evidence BOM with evinse -l go and import the enriched output.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printTable(
+      { components: coverageComponents, dependencies: [] },
+      undefined,
+      undefined,
+      `Found ${coverageComponents.length} Go component(s) with Golem evidence coverage.`,
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("unsafehotspots", {
+  help: "show components carrying rusi, golem, or kosi memory-safety findings",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom?.components && !interactiveBom?.metadata?.component) {
+      console.log("No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const unsafeComponents = getMemorySafetyComponents(interactiveBom);
+    if (!unsafeComponents.length) {
+      console.log(
+        "No memory-safety findings found. Generate an evidence BOM with evinse --rusi-memory-safety -l rust, evinse --golem-memory-safety -l go, or evinse -l kotlin, and import the enriched output.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    printTable(
+      { components: unsafeComponents, dependencies: [] },
+      undefined,
+      undefined,
+      `Found ${unsafeComponents.length} component(s) with memory-safety findings. The cdx:<tool>:memorySafety:ruleIds, :cwes, :findingCount and :maxConfidence properties say what fired and how sure the analyzer was; the messages live in the tool's own report and in the SARIF file a --memory-safety-sarif run writes.`,
+    );
+    this.displayPrompt();
+  },
+});
+function hasScalasemProperties(component) {
+  return Boolean(
+    component?.properties?.some((property) =>
+      property?.name?.startsWith("cdx:scalasem:"),
+    ),
+  );
+}
+
+cdxgenRepl.defineCommand("scalasemsummary", {
+  help: "summarize Scala Evinse/scalasem metadata and evidence coverage",
+  action() {
+    const interactiveBom = getInteractiveBom();
+    if (!interactiveBom) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    if (!hasScalasemProperties(interactiveBom.metadata?.component)) {
+      console.log(
+        "No scalasem properties found. Generate an evidence BOM with evinse -l scala or cdxgen --evidence to use this view.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const rootComponent = interactiveBom.metadata?.component || {};
+    const components = interactiveBom.components || [];
+    const occurrences = components.reduce(
+      (total, component) =>
+        total + (component?.evidence?.occurrences?.length || 0),
+      0,
+    );
+    const occurrencesWithLine = components.reduce(
+      (total, component) =>
+        total +
+        (component?.evidence?.occurrences || []).filter(
+          (occurrence) => occurrence?.line,
+        ).length,
+      0,
+    );
+    const callstacks = components.filter(
+      (component) => component?.evidence?.callstack?.frames?.length,
+    ).length;
+    const cryptoAssets = components.filter(
+      (component) => component?.type === "cryptographic-asset",
+    ).length;
+    printKeyValueTable("Scala Evinse / scalasem summary", [
+      [
+        "Schema version",
+        getPropertyValue(rootComponent, "cdx:scalasem:schemaVersion"),
+      ],
+      [
+        "Facts source",
+        getPropertyValue(rootComponent, "cdx:scalasem:factsSource"),
+      ],
+      [
+        "Scala versions",
+        getPropertyValue(rootComponent, "cdx:scalasem:scalaVersions"),
+      ],
+      ["Platforms", getPropertyValue(rootComponent, "cdx:scalasem:platforms")],
+      [
+        "Files analyzed",
+        getPropertyValue(rootComponent, "cdx:scalasem:filesAnalyzed"),
+      ],
+      ["Degraded", getPropertyValue(rootComponent, "cdx:scalasem:degraded")],
+      ...(rootComponent.properties || [])
+        .filter((property) =>
+          property?.name?.startsWith("cdx:scalasem:diagnostic:"),
+        )
+        .map((property) => [
+          `Diagnostic ${property.name.slice("cdx:scalasem:diagnostic:".length)}`,
+          property.value,
+        ]),
+      [
+        "Components with occurrences",
+        components.filter((c) => c?.evidence?.occurrences?.length).length,
+      ],
+      ["Occurrences", occurrences],
+      ["Occurrences with line", occurrencesWithLine],
+      ["Components with call stacks", callstacks],
+      ["Crypto assets", cryptoAssets],
+      ["Services", (interactiveBom.services || []).length],
+    ]);
+    this.displayPrompt();
+  },
+});
+
+cdxgenRepl.defineCommand("auditfindings", {
+  help: "summarize cdx-audit and bom-audit annotations from the loaded BOM",
+  action() {
+    if (!sbom) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const auditAnnotations = getAuditAnnotations();
+    if (!auditAnnotations.length) {
+      console.log(
+        "No audit annotations found. Generate an SBOM with --bom-audit or import a BOM enriched by cdx-audit.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const rows = [
+      ["Engine", "Severity", "Rule", "Target / Edge", "Next action"],
+    ];
+    auditAnnotations.forEach((annotation) => {
+      const props = annotation.properties;
+      rows.push([
+        props["cdx:audit:engine"] || "bom-audit",
+        props["cdx:audit:severity"] || "unknown",
+        props["cdx:audit:topFinding:ruleId"] ||
+          props["cdx:audit:ruleId"] ||
+          "-",
+        props["cdx:audit:dispatch:edge"] ||
+          props["cdx:audit:target:purl"] ||
+          props["cdx:audit:location:file"] ||
+          annotation.firstLine,
+        props["cdx:audit:nextAction"] ||
+          props["cdx:audit:upstreamGuidance"] ||
+          props["cdx:audit:mitigation"] ||
+          "-",
+      ]);
+    });
+    printAuditTable("Audit findings", rows);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("auditactions", {
+  help: "list next actions from predictive audit annotations",
+  action() {
+    if (!sbom) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const auditAnnotations = getAuditAnnotations().filter(
+      (annotation) => annotation.properties["cdx:audit:nextAction"],
+    );
+    if (!auditAnnotations.length) {
+      console.log(
+        "No predictive next actions found. Import a BOM annotated by cdx-audit to review remediation guidance.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const rows = [["Severity", "Target", "Next action", "Upstream guidance"]];
+    auditAnnotations.forEach((annotation) => {
+      const props = annotation.properties;
+      rows.push([
+        props["cdx:audit:severity"] || "unknown",
+        props["cdx:audit:dispatch:edge"] ||
+          props["cdx:audit:target:purl"] ||
+          annotation.firstLine,
+        props["cdx:audit:nextAction"] || "-",
+        props["cdx:audit:upstreamGuidance"] || "-",
+      ]);
+    });
+    printAuditTable("Predictive audit actions", rows);
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("dispatchedges", {
+  help: "show local sender to receiver workflow edges captured by predictive audit",
+  action() {
+    if (!sbom) {
+      console.log("⚠ No BOM is loaded. Use .import command to import an SBOM");
+      this.displayPrompt();
+      return;
+    }
+    const auditAnnotations = getAuditAnnotations().filter(
+      (annotation) => annotation.properties["cdx:audit:dispatch:edge"],
+    );
+    if (!auditAnnotations.length) {
+      console.log(
+        "No local dispatch edges found. Import a BOM annotated by cdx-audit with correlated workflow dispatch findings.",
+      );
+      this.displayPrompt();
+      return;
+    }
+    const rows = [["Severity", "Rule", "Sender -> Receiver", "Receiver files"]];
+    auditAnnotations.forEach((annotation) => {
+      const props = annotation.properties;
+      rows.push([
+        props["cdx:audit:severity"] || "unknown",
+        props["cdx:audit:topFinding:ruleId"] || "-",
+        props["cdx:audit:dispatch:edge"] || annotation.firstLine,
+        props["cdx:audit:dispatch:receiverFiles"] || "-",
+      ]);
+    });
+    printAuditTable("Predictive workflow dispatch edges", rows);
+    this.displayPrompt();
+  },
 });
 cdxgenRepl.defineCommand("osinfocategories", {
   help: "view the category names for the OS info from the obom",
@@ -432,12 +2238,12 @@ cdxgenRepl.defineCommand("osinfocategories", {
     if (sbom) {
       try {
         const expression = jsonata(
-          '$distinct(components.properties[name="cdx:osquery:category"].value)'
+          '$distinct(components.properties[name="cdx:osquery:category"].value)',
         );
-        let catgories = await expression.evaluate(sbom);
+        const catgories = await expression.evaluate(sbom);
         if (!catgories) {
           console.log(
-            "Unable to retrieve the os info categories. Only OBOMs generated by cdxgen are supported by this tool."
+            "Unable to retrieve the os info categories. Only OBOMs generated by cdxgen are supported by this tool.",
           );
         } else {
           console.log(catgories.join("\n"));
@@ -446,16 +2252,256 @@ cdxgenRepl.defineCommand("osinfocategories", {
         console.log(e);
       }
     } else {
-      console.log(
-        "⚠ No OBOM is loaded. Use .import command to import an OBOM"
-      );
+      console.log("⚠ No OBOM is loaded. Use .import command to import an OBOM");
     }
     this.displayPrompt();
-  }
+  },
 });
-
+// OBOM-specific analyst helper tips for SOC/IR and compliance workflows.
+cdxgenRepl.defineCommand("obomtips", {
+  help: "show analyst tips and useful commands for OBOM investigations",
+  action() {
+    console.log("OBOM analyst quick guide:");
+    console.log("1. .osinfocategories");
+    console.log(
+      "2. Run an OS-query category command from .help (examples below)",
+    );
+    console.log("   .processes");
+    console.log("   .services_snapshot");
+    console.log("   .scheduled_tasks");
+    console.log("   .startup_items");
+    console.log("3. .inspect <name>");
+    console.log("4. .services / .print / .summary for quick pivots");
+    console.log(
+      "Tip: Generate with --bom-audit --bom-audit-categories obom-runtime for prioritized findings.",
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("hbomtips", {
+  help: "show analyst tips and useful commands for HBOM investigations",
+  action() {
+    console.log("HBOM analyst quick guide:");
+    console.log("1. .hbomsummary");
+    console.log("2. .hbomclasses");
+    console.log("3. .hbomevidence");
+    console.log("4. .hbomdiagnostics");
+    console.log("5. .hbomfirmware / .hbombuses / .hbompower");
+    console.log(
+      "6. .auditfindings to review hbom-security, hbom-performance, and hbom-compliance findings",
+    );
+    console.log("7. .search <hardwareClass or device name>");
+    console.log(
+      'Tip: .query components[properties[name="cdx:hbom:hardwareClass" and value="storage"]] filters directly by hardware class.',
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("golemtips", {
+  help: "show analyst tips and useful commands for Go Evinse/Golem investigations",
+  action() {
+    console.log("Go Evinse/Golem analyst quick guide:");
+    console.log("1. .golemsummary");
+    console.log("2. .golemhotspots");
+    console.log("3. .golemcoverage");
+    console.log("4. .occurrences / .callstack for evidence details");
+    console.log("5. .auditfindings after running --bom-audit or cdx-audit");
+    console.log("6. .inspect <component name or purl fragment>");
+    console.log(
+      "Tip: use --bom-audit-categories golem for focused Golem findings.",
+    );
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("licenses", {
+  help: "visualize license distribution",
+  async action() {
+    if (!sbom?.components) {
+      console.log("⚠ No SBOM loaded.");
+      this.displayPrompt();
+      return;
+    }
+    const licenseCounts = {};
+    let unknown = 0;
+    sbom.components.forEach((c) => {
+      if (c.licenses && c.licenses.length > 0) {
+        c.licenses.forEach((l) => {
+          const name = l.license?.id || l.license?.name || "Unknown";
+          licenseCounts[name] = (licenseCounts[name] || 0) + 1;
+        });
+      } else {
+        unknown++;
+      }
+    });
+    if (unknown > 0) licenseCounts["None/Unknown"] = unknown;
+    const sorted = Object.entries(licenseCounts).sort((a, b) => b[1] - a[1]);
+    const maxVal = sorted[0][1];
+    const maxBarLength = 40;
+    console.log("\n📊 License Distribution:\n");
+    sorted.forEach(([license, count]) => {
+      const barLen = Math.ceil((count / maxVal) * maxBarLength);
+      const bar = "█".repeat(barLen);
+      let icon = "✅";
+      if (["GPL", "AGPL"].some((r) => license.includes(r))) icon = "⚖️ ";
+      if (license === "None/Unknown") icon = "❓";
+      console.log(`${icon} ${license.padEnd(60)} | ${bar} (${count})`);
+    });
+    console.log("");
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("inspect", {
+  help: "view full JSON details of a component: .inspect <name_search_string>",
+  async action(nameStr) {
+    if (!nameStr) {
+      console.log(
+        "⚠ Specify a component name or purl fragment. Eg: .inspect lodash",
+      );
+      this.displayPrompt();
+      return;
+    }
+    if (sbom?.components) {
+      const found = sbom.components.find(
+        (c) =>
+          c.name.toLowerCase().includes(nameStr.toLowerCase()) ||
+          c.purl?.includes(nameStr),
+      );
+      if (found) {
+        console.log(JSON.stringify(found, null, 2));
+      } else {
+        console.log("❌ Component not found.");
+      }
+    }
+    this.displayPrompt();
+  },
+});
+cdxgenRepl.defineCommand("tagcloud", {
+  help: "generate a text/tag cloud based on component descriptions and tags",
+  action() {
+    if (!sbom?.components) {
+      console.log("⚠ No SBOM loaded.");
+      this.displayPrompt();
+      return;
+    }
+    const stopWords = new Set([
+      "the",
+      "and",
+      "for",
+      "with",
+      "that",
+      "this",
+      "from",
+      "are",
+      "can",
+      "use",
+      "library",
+      "framework",
+      "package",
+      "component",
+      "module",
+      "application",
+      "software",
+      "tool",
+      "version",
+      "implementation",
+      "support",
+      "based",
+      "provided",
+      "provides",
+      "using",
+      "api",
+      "interface",
+      "data",
+      "system",
+      "http",
+      "https",
+      "com",
+      "org",
+      "net",
+      "git",
+      "source",
+      "code",
+      "file",
+      "project",
+      "open",
+      "free",
+      "web",
+      "runtime",
+      "client",
+      "server",
+      "utils",
+    ]);
+    const wordCounts = new Map();
+    const addWord = (w) => {
+      if (!w) return;
+      const clean = w.toLowerCase().replace(/[^a-z0-9-]/g, "");
+      if (clean.length > 2 && !stopWords.has(clean) && Number.isNaN(clean)) {
+        wordCounts.set(clean, (wordCounts.get(clean) || 0) + 1);
+      }
+    };
+    sbom.components.forEach((c) => {
+      if (c.tags) {
+        c.tags.forEach((t) => {
+          addWord(t);
+          addWord(t);
+        });
+      }
+      if (c.description) {
+        c.description.split(/\s+/).forEach(addWord);
+      }
+      if (c.group) {
+        addWord(c.group);
+      }
+    });
+    if (wordCounts.size === 0) {
+      console.log("⚠ Not enough text data found in Description or Tags.");
+      this.displayPrompt();
+      return;
+    }
+    let sortedWords = Array.from(wordCounts.entries()).sort(
+      (a, b) => b[1] - a[1],
+    );
+    sortedWords = sortedWords.slice(0, 100);
+    const maxCount = sortedWords[0][1];
+    const minCount = sortedWords[sortedWords.length - 1][1];
+    const styles = {
+      tier1: (str) => `\x1b[1;35m${str.toUpperCase()}\x1b[0m`,
+      tier2: (str) => `\x1b[1;36m${str}\x1b[0m`,
+      tier3: (str) => `\x1b[32m${str}\x1b[0m`,
+      tier4: (str) => `\x1b[2m${str}\x1b[0m`,
+    };
+    const cloudNodes = sortedWords.map(([word, count]) => {
+      const score = (count - minCount) / (maxCount - minCount || 1);
+      let styledWord = "";
+      if (score > 0.7) styledWord = styles.tier1(word);
+      else if (score > 0.4) styledWord = styles.tier2(word);
+      else if (score > 0.1) styledWord = styles.tier3(word);
+      else styledWord = styles.tier4(word);
+      return styledWord;
+    });
+    for (let i = cloudNodes.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [cloudNodes[i], cloudNodes[j]] = [cloudNodes[j], cloudNodes[i]];
+    }
+    console.log("\n☁️  Word Cloud\n");
+    const terminalWidth = process.stdout.columns || 80;
+    let currentLine = "";
+    cloudNodes.forEach((node) => {
+      const visualLength = node.replace(/[[0-9;]*m/g, "").length + 1;
+      if (currentLine.length + visualLength > terminalWidth) {
+        console.log(currentLine);
+        currentLine = "";
+      }
+      currentLine += `${node} `;
+    });
+    console.log(currentLine);
+    console.log("\n");
+    this.displayPrompt();
+  },
+});
 // Let's dynamically define more commands from the queries
 [
+  "apk_packages",
   "apt_sources",
   "behavioral_reverse_shell",
   "certificates",
@@ -468,6 +2514,8 @@ cdxgenRepl.defineCommand("osinfocategories", {
   "docker_volumes",
   "etc_hosts",
   "firefox_addons",
+  "gatekeeper",
+  "vscode_extensions",
   "homebrew_packages",
   "installed_applications",
   "interface_addresses",
@@ -475,13 +2523,16 @@ cdxgenRepl.defineCommand("osinfocategories", {
   "kernel_integrity",
   "kernel_modules",
   "ld_preload",
+  "elevated_processes",
   "listening_ports",
   "os_version",
   "pipes",
   "pipes_snapshot",
   "portage_packages",
-  "process_events",
   "processes",
+  "secureboot_certificates",
+  "privileged_listening_ports",
+  "npm_packages",
   "python_packages",
   "rpm_packages",
   "scheduled_tasks",
@@ -494,7 +2545,6 @@ cdxgenRepl.defineCommand("osinfocategories", {
   "windows_shared_resources",
   "yum_sources",
   "appcompat_shims",
-  "atom_packages",
   "browser_plugins",
   "certificates",
   "chocolatey_packages",
@@ -506,6 +2556,7 @@ cdxgenRepl.defineCommand("osinfocategories", {
   "npm_packages",
   "opera_extensions",
   "pipes_snapshot",
+  "process_open_handles_snapshot",
   "process_open_sockets",
   "safari_extensions",
   "scheduled_tasks",
@@ -522,7 +2573,7 @@ cdxgenRepl.defineCommand("osinfocategories", {
   "wmi_cli_event_consumers",
   "wmi_cli_event_consumers_snapshot",
   "wmi_event_filters",
-  "wmi_filter_consumer_binding"
+  "wmi_filter_consumer_binding",
 ].forEach((c) => {
   cdxgenRepl.defineCommand(c, {
     help: `query the ${c} category from the OS info`,
@@ -530,7 +2581,7 @@ cdxgenRepl.defineCommand("osinfocategories", {
       if (sbom) {
         try {
           const expression = jsonata(
-            `components[properties[name="cdx:osquery:category" and value="${c}"]]`
+            `components[properties[name="cdx:osquery:category" and value="${c}"]]`,
           );
           let components = await expression.evaluate(sbom);
           if (!components) {
@@ -546,10 +2597,10 @@ cdxgenRepl.defineCommand("osinfocategories", {
         }
       } else {
         console.log(
-          "⚠ No OBOM is loaded. Use .import command to import an OBOM"
+          "⚠ No OBOM is loaded. Use .import command to import an OBOM",
         );
       }
       this.displayPrompt();
-    }
+    },
   });
 });

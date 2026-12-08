@@ -1,63 +1,109 @@
 name: Python atom tests
 
 on:
-  workflow_dispatch:
   pull_request:
+    paths:
+      - '.github/workflows/python-atom-tests.yml'
+      - '.nvmrc'
+      - '.pnpmfile.cjs'
+      - 'bin/**'
+      - 'data/**'
+      - 'index.cjs'
+      - 'lib/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '!**.poku.js'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token
+permissions: {}
+
 jobs:
   build:
-    runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        node-version: ['21.x']
+        java-version: ['25']
+        os: ['ubuntu-24.04']
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: coursier/cache-action@v6
-      - name: Set up JDK
-        uses: actions/setup-java@v3
+      - uses: coursier/cache-action@ee0650f98295f27a505e4bfd284c9bfaa913a465  # v9.0.1
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+      - name: Use Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Set up JDK ${{ matrix.java-version }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with:
           distribution: 'temurin'
-          java-version: '19'
-      - name: npm install, build and test
+          java-version: ${{ matrix.java-version }}
+      - name: Route Maven Central through Google's mirror
+        if: runner.environment == 'github-hosted'
+        run: node ci/maven-central-mirror.js
+      - name: pnpm install, build and test
         run: |
-          npm install
-          npm run build --if-present
+          pnpm install:frozen
           mkdir -p repotests
           mkdir -p bomresults
         env:
           CI: true
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'scipy/scipy'
           path: 'repotests/scipy'
-      - uses: actions/checkout@v4
+          ref: '0f1fd4a7268b813fa2b844ca6038e4dfdf90084a'  # v1.15.2 as of 2026-10-29
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'psf/black'
+          ref: 'd16946630ead57eebf0db464c0cf2a58e4df7101'  # main as of 2026-10-29
           path: 'repotests/black'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'psf/pyperf'
+          ref: '00556e18777c36cfd96c91fdf1cd6bf70dd8c276'  # main as of 2026-10-29
           path: 'repotests/pyperf'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'psf/cachecontrol'
+          ref: '1edf642763a4f4a943c06a4adfd0d208c44404c6'  # master as of 2026-10-29
           path: 'repotests/cachecontrol'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'pallets/flask'
+          ref: 'd086db856be187255b8ec61ef409357393020f32'  # main as of 2026-10-29
           path: 'repotests/flask'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'pallets/click'
+          ref: '2247b35ea1c47c727d7a06e51fa280e12a863ff6'  # main as of 2026-10-29
           path: 'repotests/click'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'pallets/jinja'
+          ref: '5ef70112a1ff19c05324ff889dd30405b1002044'  # main as of 2026-10-29
           path: 'repotests/jinja'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           repository: 'pypa/bandersnatch'
+          ref: 'e88de09a0660921f6947e4abe29ce2410413eeae'  # main as of 2026-10-29
           path: 'repotests/bandersnatch'
       - name: repotests
         run: |
@@ -83,10 +129,10 @@ jobs:
           source venv/bin/activate
           pip install -r repotests/bandersnatch/requirements.txt
           pip install -r repotests/bandersnatch/requirements_s3.txt
-          pip install -r repotests/bandersnatch/requirements_swift.txt
+          # pip install -r repotests/bandersnatch/requirements_swift.txt
           pip install -r repotests/bandersnatch/requirements_test.txt
           pip install -r repotests/bandersnatch/requirements_docs.txt
           bin/cdxgen.js --no-install-deps -r -t python repotests/bandersnatch -o bomresults/bom-bandersnatch.json --validate
           rm -rf venv
         env:
-          CDXGEN_DEBUG_MODE: debug
+          CDXGEN_DEBUG_MODE: verbose

@@ -1,0 +1,234 @@
+# Host Topology Rules
+# Category: host-topology
+# Evaluates strict, evidence-backed insights derived from merged HBOM + OBOM inventories.
+
+- id: HMX-001
+  name: "Active wired interface with live runtime addresses is operating degraded"
+  description: "A wired interface that is actually carrying runtime addresses but is negotiated at low bandwidth or half duplex represents a higher-confidence performance issue than hardware inventory alone."
+  severity: medium
+  category: host-topology
+  dry-run-support: partial
+  condition: |
+    components[
+      $prop($, 'cdx:hbom:hardwareClass') = 'network-interface'
+      and $number($firstNonEmpty($prop($, 'cdx:hostview:interface_addresses:count'), '0')) > 0
+      and (
+        $lowercase($safeStr($prop($, 'cdx:hbom:duplex'))) = 'half'
+        or (
+          $hasProp($, 'cdx:hbom:speedMbps')
+          and $number($prop($, 'cdx:hbom:speedMbps')) > 0
+          and $number($prop($, 'cdx:hbom:speedMbps')) < 1000
+        )
+      )
+    ]
+  location: |
+    {
+      "bomRef": $firstNonEmpty($."bom-ref", bom.serialNumber)
+    }
+  message: "Interface '{{ name }}' has live runtime address evidence but negotiated degraded duplex or bandwidth characteristics"
+  mitigation: "Inspect cabling, switch policy, NIC firmware/driver, and negotiated link settings before treating the issue as application-only latency."
+  evidence: |
+    {
+      "runtimeAddressCount": $prop($, 'cdx:hostview:interface_addresses:count'),
+      "driver": $prop($, 'cdx:hbom:driver'),
+      "speedMbps": $prop($, 'cdx:hbom:speedMbps'),
+      "duplex": $prop($, 'cdx:hbom:duplex'),
+      "operState": $prop($, 'cdx:hbom:operState')
+    }
+
+- id: HMX-002
+  name: "Wireless interface with live runtime address uses weak or missing link security"
+  description: "Weak wireless security on an interface that also has runtime address evidence is a stronger exposure signal than hardware inventory alone."
+  severity: high
+  category: host-topology
+  dry-run-support: partial
+  condition: |
+    components[
+      (
+        $prop($, 'cdx:hbom:hardwareClass') = 'wireless-adapter'
+        or (
+          $prop($, 'cdx:hbom:hardwareClass') = 'network-interface'
+          and $hasProp($, 'cdx:hbom:securityMode')
+        )
+      )
+      and $number($firstNonEmpty($prop($, 'cdx:hostview:interface_addresses:count'), '0')) > 0
+      and (
+        $safeStr($prop($, 'cdx:hbom:securityMode')) = ''
+        or $contains($lowercase($safeStr($prop($, 'cdx:hbom:securityMode'))), 'open')
+        or $contains($lowercase($safeStr($prop($, 'cdx:hbom:securityMode'))), 'wep')
+        or $contains($lowercase($safeStr($prop($, 'cdx:hbom:securityMode'))), 'none')
+      )
+    ]
+  location: |
+    {
+      "bomRef": $firstNonEmpty($."bom-ref", bom.serialNumber)
+    }
+  message: "Wireless interface '{{ name }}' has live runtime address evidence while using weak or missing security mode '{{ $firstNonEmpty($prop($, 'cdx:hbom:securityMode'), 'unknown') }}'"
+  mitigation: "Move the interface to WPA2/WPA3-class protections, review SSID policy, and verify that actively routed wireless links meet enterprise security baselines."
+  evidence: |
+    {
+      "runtimeAddressCount": $prop($, 'cdx:hostview:interface_addresses:count'),
+      "securityMode": $prop($, 'cdx:hbom:securityMode'),
+      "channel": $prop($, 'cdx:hbom:channel'),
+      "phyMode": $prop($, 'cdx:hbom:phyMode')
+    }
+
+- id: HMX-003
+  name: "Merged host inventory lacks strict hardware/runtime topology links"
+  description: "When a merged HBOM+OBOM view contains no strict cross-domain topology links, reviewers should treat combined host conclusions cautiously and inspect collection coverage."
+  severity: medium
+  category: host-topology
+  dry-run-support: partial
+  condition: |
+    metadata.component[
+      type = 'device'
+      and $prop($, 'cdx:hostview:mode') = 'hbom-obom-merged'
+      and $number($firstNonEmpty($prop($, 'cdx:hostview:topologyLinkCount'), '0')) = 0
+    ]
+  location: |
+    {
+      "bomRef": $firstNonEmpty($."bom-ref", bom.serialNumber)
+    }
+  message: "Merged host inventory for '{{ name }}' contains no strict HBOM-to-OBOM topology links"
+  mitigation: "Review collector coverage, ensure runtime categories such as interface_addresses or kernel_modules (logical_drives on Windows) are available, and prefer exact identifier-bearing probes over heuristic joins."
+  evidence: |
+    {
+      "hostViewMode": $prop($, 'cdx:hostview:mode'),
+      "hardwareComponentCount": $prop($, 'cdx:hostview:hardwareComponentCount'),
+      "runtimeComponentCount": $prop($, 'cdx:hostview:runtimeComponentCount'),
+      "topologyLinkCount": $prop($, 'cdx:hostview:topologyLinkCount')
+    }
+
+- id: HMX-004
+  name: "Mounted storage with explicit runtime evidence is reporting degraded health"
+  description: "Storage health issues become higher-confidence operational findings when the hardware component is also linked to an active runtime mount or logical drive using exact identifiers."
+  severity: high
+  category: host-topology
+  dry-run-support: partial
+  condition: |
+    components[
+      (
+        $prop($, 'cdx:hbom:hardwareClass') = 'storage'
+        or $prop($, 'cdx:hbom:hardwareClass') = 'storage-device'
+        or $prop($, 'cdx:hbom:hardwareClass') = 'storage-volume'
+      )
+      and (
+        $number($firstNonEmpty($prop($, 'cdx:hostview:mount_hardening:count'), '0')) > 0
+        or $number($firstNonEmpty($prop($, 'cdx:hostview:runtime-storage:count'), '0')) > 0
+      )
+      and (
+        $contains($lowercase($safeStr($prop($, 'cdx:hbom:smartStatus'))), 'fail')
+        or $contains($lowercase($safeStr($prop($, 'cdx:hbom:health'))), 'degrad')
+        or $number($firstNonEmpty($prop($, 'cdx:hbom:wearPercentageUsed'), '0')) >= 90
+      )
+    ]
+  location: |
+    {
+      "bomRef": $firstNonEmpty($."bom-ref", bom.serialNumber)
+    }
+  message: "Storage component '{{ name }}' is explicitly linked to a runtime mount or drive while reporting degraded health telemetry"
+  mitigation: "Prioritize remediation for the backing device because the linked runtime mount evidence shows the degraded storage is actively in use."
+  evidence: |
+    {
+      "mountCount": $prop($, 'cdx:hostview:mount_hardening:count'),
+      "runtimeStorageCount": $prop($, 'cdx:hostview:runtime-storage:count'),
+      "smartStatus": $prop($, 'cdx:hbom:smartStatus'),
+      "health": $prop($, 'cdx:hbom:health'),
+      "wearPercentageUsed": $prop($, 'cdx:hbom:wearPercentageUsed')
+    }
+
+- id: HMX-005
+  name: "Explicit HBOM secure-boot trust anchor matches a revoked runtime Secure Boot certificate"
+  description: "When HBOM metadata carries an explicit Secure Boot certificate identifier that strictly links to runtime secureboot_certificates data, revoked trust anchors indicate a higher-confidence firmware trust issue."
+  severity: high
+  category: host-topology
+  dry-run-support: partial
+  variables:
+    revokedCertificates: |
+      components[
+        $prop($, 'cdx:osquery:category') = 'secureboot_certificates'
+        and $number($firstNonEmpty($prop($, 'revoked'), '0')) > 0
+      ]
+  condition: |
+    $count($revokedCertificates) > 0
+    and $number($firstNonEmpty($prop(metadata.component, 'cdx:hostview:secureboot_certificates:count'), '0')) > 0
+    ? $revokedCertificates
+  location: |
+    {
+      "bomRef": $firstNonEmpty($."bom-ref", bom.serialNumber)
+    }
+  message: "Secure Boot certificate '{{ name }}' is revoked and the host also has an explicit HBOM trust-anchor link for this Secure Boot surface"
+  mitigation: "Review firmware trust policy, remove revoked Secure Boot entries from active trust sets, and verify that the expected db/dbx anchors on the host still match the approved platform state."
+  evidence: |
+    {
+      "linkedSecureBootCertificateCount": $prop($, 'cdx:hostview:secureboot_certificates:count'),
+      "revokedCertificateCount": $count($revokedCertificates)
+    }
+
+- id: HMX-006
+  name: "HotSpot JDK affected by the C2 Base64 intrinsic overflow runs on a CPU with AVX-512 VBMI"
+  description: "A HotSpot JDK from 17.0.6 on is affected by CVE-2026-114938 (Java4Shell), a heap overflow in the C2 Base64 decode intrinsic that needs avx512f, avx512bw, avx512vbmi and bmi2. The merged host view carries both: a processor that lists all four features, and a JDK whose exposure cdxgen computed from its version and VM. OpenJ9 and Semeru are not affected, and neither is a JDK whose processes all run with -XX:-UseBASE64Intrinsics or -XX:UseAVX=0, 1 or 2."
+  severity: critical
+  category: host-topology
+  dry-run-support: partial
+  variables:
+    processors: |
+      components[$prop($, 'cdx:hbom:hardwareClass') = 'processor']
+    vulnerableProcessors: |
+      $processors[
+        $listContains($propList($, 'cdx:hbom:cpuFeatures'), 'avx512f')
+        and $listContains($propList($, 'cdx:hbom:cpuFeatures'), 'avx512bw')
+        and $listContains($propList($, 'cdx:hbom:cpuFeatures'), 'avx512vbmi')
+        and $listContains($propList($, 'cdx:hbom:cpuFeatures'), 'bmi2')
+      ]
+  condition: |
+    $count($vulnerableProcessors) > 0 ? components[
+      $prop($, 'cdx:java:base64IntrinsicExposure') = 'exposed'
+    ]
+  location: |
+    {
+      "bomRef": $firstNonEmpty($."bom-ref", bom.serialNumber)
+    }
+  message: "{{ $firstNonEmpty($prop($, 'cdx:java:vendor'), 'The') }} JDK {{ version }}{{ $hasProp($, 'cdx:java:home') ? ' at ' & $prop($, 'cdx:java:home') : '' }} is affected by Java4Shell (CVE-2026-114938) and this host's CPU has AVX-512 VBMI"
+  mitigation: "Start the JVMs of this JDK with -XX:+IgnoreUnrecognizedVMOptions -XX:-UseBASE64Intrinsics (for example through JAVA_TOOL_OPTIONS), and restart any running Gradle daemon. Move to a JDK build that fixes CVE-2026-114938 once the vendor publishes one."
+  evidence: |
+    {
+      "javaVersion": version,
+      "vendor": $prop($, 'cdx:java:vendor'),
+      "build": $prop($, 'cdx:java:build'),
+      "home": $prop($, 'cdx:java:home'),
+      "vm": $prop($, 'cdx:java:vm'),
+      "processor": $processors[0].name
+    }
+
+- id: HMX-007
+  name: "HotSpot JDK affected by the C2 Base64 intrinsic overflow runs on a CPU whose features are unknown"
+  description: "A HotSpot JDK from 17.0.6 on is affected by CVE-2026-114938 (Java4Shell) on CPUs with AVX-512 VBMI. The host view carries no CPU feature list (cdx:hbom:cpuFeatures), so the host cannot be called safe. Treat it as unknown until the feature flags are collected. A processor that reports an arm64 or aarch64 architecture is not affected and is not unknown."
+  severity: medium
+  category: host-topology
+  dry-run-support: partial
+  variables:
+    knownProcessors: |
+      components[
+        $prop($, 'cdx:hbom:hardwareClass') = 'processor'
+        and (
+          $count($propList($, 'cdx:hbom:cpuFeatures')) > 0
+          or $lowercase($safeStr($prop($, 'cdx:hbom:architecture'))) in ['arm64', 'aarch64']
+        )
+      ]
+  condition: |
+    $count($knownProcessors) = 0 ? components[
+      $prop($, 'cdx:java:base64IntrinsicExposure') = 'exposed'
+    ]
+  location: |
+    {
+      "bomRef": $firstNonEmpty($."bom-ref", bom.serialNumber)
+    }
+  message: "{{ $firstNonEmpty($prop($, 'cdx:java:vendor'), 'The') }} JDK {{ version }} is affected by Java4Shell (CVE-2026-114938) on AVX-512 VBMI CPUs, and the host view lists no CPU features to rule that out"
+  mitigation: "Collect the host hardware inventory with CPU features (cdxgen -t hbom --include-runtime), or check /proc/cpuinfo for avx512f, avx512bw, avx512vbmi and bmi2. Apply -XX:+IgnoreUnrecognizedVMOptions -XX:-UseBASE64Intrinsics if the host has them."
+  evidence: |
+    {
+      "javaVersion": version,
+      "vendor": $prop($, 'cdx:java:vendor'),
+      "home": $prop($, 'cdx:java:home')
+    }
